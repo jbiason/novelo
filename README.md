@@ -7,21 +7,42 @@ being filed in folders.
 Every note is a plain Markdown file in one folder, with its properties in the
 format Obsidian uses. There is no database.
 
-**Status:** early development. The core library reads, writes and searches
-notes, but there is no interface yet, so there is nothing to run.
+**Status:** early development. It can be used on your own machine. There is no
+login yet, so it can't be opened from anywhere else.
+
+## Using it
+
+```sh
+cargo run --release
+```
+
+Then open <http://127.0.0.1:8085>. Notes are kept in
+`~/.local/share/novelo/notes/`, unless you say otherwise:
+
+| Option | Variable | In `~/.config/novelo/novelo.toml` |
+|---|---|---|
+| `--notes-dir` | `NOVELO_NOTES_DIR` | `notes_dir = "/path/to/notes"` |
+| `--listen` | `NOVELO_LISTEN` | `listen = "127.0.0.1:8085"` |
+
+Notes can also be changed with any editor, but Novelo only reads them when it
+starts. Deleted notes go to `.trash/`, inside the folder with the notes.
 
 ## Layout
 
 - `core/` (`novelo-core`): note files, threads, visibility and search. It knows
   nothing about any interface.
+- `web/` (`novelo-web`): the web interface, which is the `novelo` program.
 
 ## Development
 
 ```sh
 cargo test
 cargo clippy --all-targets
+python3 web/tests/browser.py target/debug/novelo    # needs Firefox
 cargo run --release --example measure    # time 10,000 notes
 ```
+
+`web/assets/htmx.min.js` is [htmx](https://htmx.org) 2.0.11, unchanged.
 
 ## License
 

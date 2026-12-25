@@ -1,0 +1,18 @@
+[
+  {"text": "", "length": 0},
+  {"text": "two\nlines", "length": 9},
+  {"text": "**bold**", "length": 8},
+  {"text": "Endereço", "length": 8},
+  {"text": "Endereço", "length": 8},
+  {"text": "👩‍👩‍👧 🇧🇷 👍🏽", "length": 5},
+  {"text": "https://example.com/a/very/long/path?q=1", "length": 0},
+  {"text": "see http://a.example and https://b.example now", "length": 13},
+  {"text": "https://a.example\nnext", "length": 5},
+  {"text": "https is not a URL", "length": 18},
+  {"text": "[text](https://example.com)", "length": 8},
+  {"text": "[text](https://example.com), more", "length": 14},
+  {"text": "[film](https://example.com/Rust_(film)) ok", "length": 11},
+  {"text": "[a](https://a.example)[b](https://b.example)", "length": 10},
+  {"text": "[a](<https://a.example>)", "length": 6},
+  {"text": "(https://a.example) more", "length": 6}
+]

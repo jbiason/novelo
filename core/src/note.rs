@@ -9,6 +9,7 @@ use std::{
 };
 
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime};
+use unicode_segmentation::UnicodeSegmentation;
 use yaml_serde::{Mapping, Value};
 
 use crate::ProblemKind;
@@ -94,6 +95,25 @@ pub struct Note {
     /// the note can't be changed.
     pub read_only: bool,
     pub version: Version,
+}
+
+impl Note {
+    /// The first words of the text, in one line, for where the whole note
+    /// doesn't fit. Markdown stays as it was typed.
+    pub fn excerpt(&self) -> String {
+        const LENGTH: usize = 60;
+        let line = self.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let Some((end, _)) = line.grapheme_indices(true).nth(LENGTH) else {
+            return line;
+        };
+        let cut = &line[..end];
+        // Not in the middle of a word, unless there is only one.
+        let cut = match line[end..].starts_with(' ') {
+            true => cut,
+            false => cut.rsplit_once(' ').map_or(cut, |(words, _)| words),
+        };
+        format!("{cut}…")
+    }
 }
 
 /// A note that isn't connected to the others yet.
@@ -490,6 +510,22 @@ mod tests {
         let written = properties(split(&after).unwrap().0).unwrap();
         assert_eq!(written, expected);
         assert!(written.keys().eq(expected.keys()));
+    }
+
+    #[test]
+    fn an_excerpt_has_whole_words_in_one_line() {
+        let excerpt = |text: &str| parse(text).note.excerpt();
+        assert_eq!(excerpt("Short\n\n  note"), "Short note");
+        assert_eq!(excerpt(&"é".repeat(60)), "é".repeat(60));
+        assert_eq!(excerpt(&"é".repeat(61)), "é".repeat(60) + "…");
+        let words = "ten chars ".repeat(7);
+        assert_eq!(
+            excerpt(&words),
+            "ten chars ".repeat(6).trim_end().to_owned() + "…"
+        );
+        // This one would end in the middle of "chars".
+        let expected = "xxx".to_owned() + &"ten chars ".repeat(5) + "ten…";
+        assert_eq!(excerpt(&("xxx".to_owned() + &words)), expected);
     }
 
     #[test]

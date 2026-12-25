@@ -47,38 +47,19 @@ fn url_end(url: &str, in_link: bool) -> usize {
 mod tests {
     use super::*;
 
-    #[test]
-    fn counts_what_a_person_would_call_a_character() {
-        assert_eq!(text_length(""), 0);
-        assert_eq!(text_length("two\nlines"), 9);
-        assert_eq!(text_length("**bold**"), 8);
-        assert_eq!(text_length("Endereço"), 8);
-        assert_eq!(text_length("Enderec\u{327}o"), 8);
-        assert_eq!(text_length("👩‍👩‍👧 🇧🇷 👍🏽"), 5);
+    #[derive(serde::Deserialize)]
+    struct Example {
+        text: String,
+        length: usize,
     }
 
+    /// Interfaces that count by themselves are tested with these too.
     #[test]
-    fn urls_are_free() {
-        assert_eq!(text_length("https://example.com/a/very/long/path?q=1"), 0);
-        assert_eq!(
-            text_length("see http://a.example and https://b.example now"),
-            13
-        );
-        assert_eq!(text_length("https://a.example\nnext"), 5);
-        assert_eq!(text_length("https is not a URL"), 18);
-    }
-
-    #[test]
-    fn only_the_target_of_a_markdown_link_is_free() {
-        assert_eq!(text_length("[text](https://example.com)"), 8);
-        assert_eq!(text_length("[text](https://example.com), more"), 14);
-        assert_eq!(
-            text_length("[film](https://example.com/Rust_(film)) ok"),
-            11
-        );
-        assert_eq!(
-            text_length("[a](https://a.example)[b](https://b.example)"),
-            10
-        );
+    fn counts_the_examples() {
+        let examples = include_str!("../tests/lengths.json");
+        let examples: Vec<Example> = serde_json::from_str(examples).unwrap();
+        for Example { text, length } in examples {
+            assert_eq!(text_length(&text), length, "{text:?}");
+        }
     }
 }
