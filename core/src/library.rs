@@ -1,15 +1,17 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, DirEntry},
     io,
     num::NonZero,
-    path::{Path, PathBuf},
+    path::Path,
     thread,
 };
 
 use crate::{
-    Note, NoteId, Problem, ProblemKind,
+    Note, NoteId, OpenError, Problem, ProblemKind, SearchResult,
     note::{ParsedNote, id_from_file_name, modified},
+    search::Query,
+    store::Folder,
 };
 
 /// Who is asking.
@@ -27,34 +29,33 @@ impl Reader {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("can't read the notes folder {}: {source}", .path.display())]
-pub struct LoadError {
-    pub path: PathBuf,
-    pub source: io::Error,
-}
-
 /// All the notes in a folder, connected into threads.
 #[derive(Debug)]
 pub struct Library {
+    pub(crate) folder: Folder,
     /// Oldest first.
-    notes: Vec<Node>,
-    by_id: HashMap<NoteId, usize>,
+    pub(crate) notes: Vec<Node>,
+    pub(crate) by_id: HashMap<NoteId, usize>,
+    /// The files that aren't in `notes`.
+    unreadable: Vec<Problem>,
+    /// All of them, including the unreadable ones.
     problems: Vec<Problem>,
 }
 
 /// A note and its place in a thread. Other notes are indexes in
 /// [`Library::notes`].
 #[derive(Debug)]
-struct Node {
-    note: Note,
-    parent: Option<usize>,
+pub(crate) struct Node {
+    /// The note as it is in its file, which can say something else about its
+    /// place.
+    pub parsed: ParsedNote,
+    pub parent: Option<usize>,
     /// Oldest first.
-    followups: Vec<usize>,
+    pub followups: Vec<usize>,
     /// The top-level note of the thread.
-    root: usize,
+    pub root: usize,
     /// Whether the thread is public. Only meaningful on top-level notes.
-    public: bool,
+    pub public: bool,
 }
 
 /// A thread as shown in the timeline.
@@ -86,113 +87,168 @@ pub struct ThreadEntry<'a> {
 }
 
 impl Library {
-    /// Reads every note in a folder.
+    /// Opens a folder, which has to exist, and reads every note in it.
     ///
     /// Subfolders, hidden files and files that don't end in `.md` are ignored.
     /// A file with something wrong never makes this fail; see
-    /// [`problems`](Self::problems).
-    pub fn load(folder: impl AsRef<Path>) -> Result<Self, LoadError> {
-        let folder = folder.as_ref();
-        let error = |source| LoadError {
-            path: folder.to_owned(),
-            source,
+    /// [`problems`](Self::problems). A deletion that was interrupted is
+    /// finished first.
+    ///
+    /// Only one library can be open for each folder.
+    pub fn open(folder: impl AsRef<Path>) -> Result<Self, OpenError> {
+        let mut library = Self {
+            folder: Folder::open(folder.as_ref())?,
+            notes: Vec::new(),
+            by_id: HashMap::new(),
+            unreadable: Vec::new(),
+            problems: Vec::new(),
         };
 
-        let entries: Vec<DirEntry> = fs::read_dir(folder)
-            .and_then(Iterator::collect)
-            .map_err(error)?;
-
+        let path = library.folder.path();
+        let entries: Vec<DirEntry> =
+            fs::read_dir(path)
+                .and_then(Iterator::collect)
+                .map_err(|source| OpenError::Unusable {
+                    path: path.to_owned(),
+                    source,
+                })?;
         let mut notes = Vec::with_capacity(entries.len());
-        let mut problems = Vec::new();
         for (entry, note) in entries.iter().zip(read_all(&entries)) {
             match note {
                 Ok(note) => notes.extend(note),
-                Err(source) => problems.push(Problem {
+                Err(source) => library.unreadable.push(Problem {
                     file: entry.file_name().to_string_lossy().into_owned(),
                     kind: ProblemKind::Unreadable(source.to_string()),
                 }),
             }
         }
-        Ok(Self::connect(notes, problems))
+        library.connect(notes);
+        Ok(library)
+    }
+
+    /// Adds, replaces or removes notes, and builds the threads again.
+    pub(crate) fn update(&mut self, changes: Vec<(NoteId, Option<ParsedNote>)>) {
+        let changed: HashSet<&NoteId> = changes.iter().map(|(id, _)| id).collect();
+        let mut notes: Vec<ParsedNote> = std::mem::take(&mut self.notes)
+            .into_iter()
+            .map(|node| node.parsed)
+            .filter(|parsed| !changed.contains(&parsed.note.id))
+            .collect();
+        notes.extend(changes.into_iter().filter_map(|(_, parsed)| parsed));
+        self.connect(notes);
     }
 
     /// Builds the threads. The order of the notes doesn't matter.
-    fn connect(mut parsed: Vec<ParsedNote>, mut problems: Vec<Problem>) -> Self {
+    fn connect(&mut self, mut notes: Vec<ParsedNote>) {
         // With the notes in order, so are the followups added below.
-        parsed.sort_by(|a, b| (a.note.date, &a.note.id).cmp(&(b.note.date, &b.note.id)));
-        let by_id: HashMap<NoteId, usize> = parsed
+        notes.sort_by(|a, b| (a.note.date, &a.note.id).cmp(&(b.note.date, &b.note.id)));
+        self.by_id = notes
             .iter()
             .enumerate()
             .map(|(index, parsed)| (parsed.note.id.clone(), index))
             .collect();
 
-        let mut parents = Vec::with_capacity(parsed.len());
-        for note in &mut parsed {
-            let parent = note.parent.as_ref().and_then(|id| by_id.get(id)).copied();
-            if let (Some(id), None) = (&note.parent, parent) {
-                note.problems
-                    .push(ProblemKind::MissingParent(id.to_string()));
-                note.public = false;
+        self.problems = self.unreadable.clone();
+        for parsed in &notes {
+            let problems = parsed.problems.iter().cloned();
+            self.problems.extend(problems.map(|kind| Problem {
+                file: parsed.note.id.file_name(),
+                kind,
+            }));
+        }
+
+        let mut parents = Vec::with_capacity(notes.len());
+        for parsed in &notes {
+            let parent = parsed.parent.as_ref();
+            let index = parent.and_then(|id| self.by_id.get(id)).copied();
+            if let (Some(id), None) = (parent, index) {
+                self.problems.push(Problem {
+                    file: parsed.note.id.file_name(),
+                    kind: ProblemKind::MissingParent(id.to_string()),
+                });
             }
-            parents.push(parent);
+            parents.push(index);
         }
         for members in loops(&parents) {
             // The oldest, since the notes are in order.
-            let first = members[0];
-            parents[first] = None;
-            let ids = members.iter().map(|&i| parsed[i].note.id.clone()).collect();
-            parsed[first].public = false;
-            parsed[first].problems.push(ProblemKind::ParentLoop(ids));
+            parents[members[0]] = None;
+            let ids = members.iter().map(|&index| notes[index].note.id.clone());
+            self.problems.push(Problem {
+                file: notes[members[0]].note.id.file_name(),
+                kind: ProblemKind::ParentLoop(ids.collect()),
+            });
         }
+        self.problems.sort_by(|a, b| a.file.cmp(&b.file));
 
-        let mut notes = Vec::with_capacity(parsed.len());
-        for (index, parsed) in parsed.into_iter().enumerate() {
-            let file = parsed.note.id.file_name();
-            problems.extend(parsed.problems.into_iter().map(|kind| Problem {
-                file: file.clone(),
-                kind,
-            }));
-            notes.push(Node {
-                note: parsed.note,
+        self.notes = notes
+            .into_iter()
+            .enumerate()
+            .map(|(index, parsed)| Node {
                 parent: parents[index],
                 followups: Vec::new(),
                 root: index,
-                public: parsed.public,
-            });
-        }
+                // With a parent that is missing or in a loop, it stays private.
+                public: parsed.public && parsed.parent.is_none(),
+                parsed,
+            })
+            .collect();
         for (index, parent) in parents.into_iter().enumerate() {
             if let Some(parent) = parent {
-                notes[parent].followups.push(index);
+                self.notes[parent].followups.push(index);
             }
         }
-        problems.sort_by(|a, b| a.file.cmp(&b.file));
-
-        let mut library = Self {
-            notes,
-            by_id,
-            problems,
-        };
-        for root in 0..library.notes.len() {
-            if library.notes[root].parent.is_none() {
-                for (index, _) in library.branch(root) {
-                    library.notes[index].root = root;
+        for root in 0..self.notes.len() {
+            if self.notes[root].parent.is_none() {
+                for (index, _) in self.branch(root) {
+                    self.notes[index].root = root;
                 }
             }
         }
-        library
     }
 
-    /// The top-level notes, newest first.
+    /// Every thread, by its top-level note and with the newest first.
     pub fn timeline(&self, reader: Reader) -> Vec<ThreadSummary<'_>> {
-        self.notes
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, node)| node.parent.is_none() && reader.can_see(node.public))
-            .map(|(index, node)| ThreadSummary {
-                note: &node.note,
-                public: node.public,
-                followups: self.branch(index).len() - 1,
+        self.threads(reader)
+            .map(|index| self.summary(index))
+            .collect()
+    }
+
+    /// The threads in which any note has a tag, with the newest first.
+    pub fn timeline_with_tag(&self, reader: Reader, tag: &str) -> Vec<ThreadSummary<'_>> {
+        let tag = tag.to_lowercase();
+        let has_tag = |index: usize| {
+            let mut tags = self.notes[index].parsed.note.tags.iter();
+            tags.any(|other| other.to_lowercase() == tag)
+        };
+        self.threads(reader)
+            .filter(|&root| self.branch(root).iter().any(|&(index, _)| has_tag(index)))
+            .map(|index| self.summary(index))
+            .collect()
+    }
+
+    /// Every tag that the reader can see on some note, in alphabetical order.
+    ///
+    /// Tags that are only different in case are the same, and are spelled as in
+    /// the oldest note.
+    pub fn tags(&self, reader: Reader) -> Vec<&str> {
+        let mut tags = BTreeMap::new();
+        for note in self.visible(reader) {
+            for tag in &note.tags {
+                tags.entry(tag.to_lowercase()).or_insert(tag.as_str());
+            }
+        }
+        tags.into_values().collect()
+    }
+
+    /// The notes that have every word of the query in their text, with the
+    /// newest first. Case and accents don't matter.
+    pub fn search(&self, reader: Reader, query: &str) -> Vec<SearchResult<'_>> {
+        let query = Query::new(query);
+        let notes = self.visible(reader).rev();
+        notes
+            .filter_map(|note| {
+                let matches = query.find(&note.text)?;
+                Some(SearchResult { note, matches })
             })
             .collect()
     }
@@ -208,8 +264,8 @@ impl Library {
             .map(|(index, depth)| {
                 let node = &self.notes[index];
                 ThreadEntry {
-                    note: &node.note,
-                    parent: node.parent.map(|parent| &self.notes[parent].note.id),
+                    note: &node.parsed.note,
+                    parent: node.parent.map(|parent| &self.notes[parent].parsed.note.id),
                     depth,
                 }
             })
@@ -224,7 +280,8 @@ impl Library {
     ///
     /// For a visitor, a private note is the same as one that doesn't exist.
     pub fn note(&self, reader: Reader, id: &str) -> Option<&Note> {
-        self.find(reader, id).map(|index| &self.notes[index].note)
+        self.find(reader, id)
+            .map(|index| &self.notes[index].parsed.note)
     }
 
     /// The files that don't follow the rules, by name. Only the owner is told.
@@ -235,15 +292,46 @@ impl Library {
         }
     }
 
+    pub(crate) fn ids(&self) -> Vec<NoteId> {
+        let notes = self.notes.iter();
+        notes.map(|node| node.parsed.note.id.clone()).collect()
+    }
+
     fn find(&self, reader: Reader, id: &str) -> Option<usize> {
         let index = *self.by_id.get(id)?;
-        let public = self.notes[self.notes[index].root].public;
-        reader.can_see(public).then_some(index)
+        self.can_see(reader, index).then_some(index)
+    }
+
+    fn can_see(&self, reader: Reader, index: usize) -> bool {
+        reader.can_see(self.notes[self.notes[index].root].public)
+    }
+
+    /// The notes that a reader can see, with the oldest first.
+    fn visible(&self, reader: Reader) -> impl DoubleEndedIterator<Item = &Note> {
+        let notes = self.notes.iter().enumerate();
+        notes
+            .filter(move |&(index, _)| self.can_see(reader, index))
+            .map(|(_, node)| &node.parsed.note)
+    }
+
+    /// The top-level notes that a reader can see, with the newest first.
+    fn threads(&self, reader: Reader) -> impl Iterator<Item = usize> {
+        (0..self.notes.len())
+            .rev()
+            .filter(move |&index| self.notes[index].parent.is_none() && self.can_see(reader, index))
+    }
+
+    fn summary(&self, root: usize) -> ThreadSummary<'_> {
+        ThreadSummary {
+            note: &self.notes[root].parsed.note,
+            public: self.notes[root].public,
+            followups: self.branch(root).len() - 1,
+        }
     }
 
     /// A note and everything below it, in reading order and with the depth from
     /// that note. Not recursive, as a thread can be of any depth.
-    fn branch(&self, index: usize) -> Vec<(usize, usize)> {
+    pub(crate) fn branch(&self, index: usize) -> Vec<(usize, usize)> {
         let mut branch = Vec::new();
         let mut pending = vec![(index, 0)];
         while let Some((index, depth)) = pending.pop() {
@@ -330,6 +418,13 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::Version;
+
+    fn library(notes: Vec<ParsedNote>) -> Library {
+        let mut library = Library::open(tempfile::tempdir().unwrap()).unwrap();
+        library.connect(notes);
+        library
+    }
 
     /// Notes with any parents: missing ones, themselves, loops and valid ones.
     fn any_notes() -> impl Strategy<Value = Vec<ParsedNote>> {
@@ -345,9 +440,11 @@ mod tests {
                         tags: Vec::new(),
                         text: String::new(),
                         read_only: false,
+                        version: Version::of(b""),
                     },
                     parent: parent.map(|parent| NoteId::new(parent.to_string())),
                     public,
+                    dated_by_file: false,
                     problems: Vec::new(),
                 })
                 .collect()
@@ -369,7 +466,7 @@ mod tests {
     proptest! {
         #[test]
         fn every_note_is_in_exactly_one_thread(notes in any_notes()) {
-            let library = Library::connect(notes.clone(), Vec::new());
+            let library = library(notes.clone());
             let mut seen = HashSet::new();
             for thread in threads(&library, Reader::Owner) {
                 for entry in &thread.entries {
@@ -383,7 +480,7 @@ mod tests {
 
         #[test]
         fn a_changed_parent_is_always_reported(notes in any_notes()) {
-            let library = Library::connect(notes.clone(), Vec::new());
+            let library = library(notes.clone());
             let written: HashMap<_, _> =
                 notes.iter().map(|n| (&n.note.id, n.parent.as_ref())).collect();
             for thread in threads(&library, Reader::Owner) {
@@ -397,7 +494,7 @@ mod tests {
 
         #[test]
         fn visitors_only_see_threads_whose_first_note_is_public(notes in any_notes()) {
-            let library = Library::connect(notes.clone(), Vec::new());
+            let library = library(notes.clone());
             let public: HashSet<_> = notes
                 .iter()
                 .filter(|n| n.public && n.parent.is_none())
@@ -420,8 +517,8 @@ mod tests {
                 (Just(notes.clone()), Just(notes).prop_shuffle())
             })
         ) {
-            let a = Library::connect(notes, Vec::new());
-            let b = Library::connect(shuffled, Vec::new());
+            let a = library(notes);
+            let b = library(shuffled);
             prop_assert_eq!(threads(&a, Reader::Owner), threads(&b, Reader::Owner));
             prop_assert_eq!(a.problems, b.problems);
         }
@@ -437,12 +534,14 @@ mod tests {
                 tags: Vec::new(),
                 text: String::new(),
                 read_only: false,
+                version: Version::of(b""),
             },
             parent: index.checked_sub(1).map(|p| NoteId::new(p.to_string())),
             public: true,
+            dated_by_file: false,
             problems: Vec::new(),
         });
-        let library = Library::connect(notes.collect(), Vec::new());
+        let library = library(notes.collect());
         let thread = library.thread(Reader::Visitor, "50000").unwrap();
         assert_eq!(thread.entries.last().unwrap().depth, 99_999);
     }

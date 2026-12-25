@@ -3,7 +3,7 @@
 use std::{fs, path::Path};
 
 use chrono::{DateTime, Local, NaiveDateTime};
-use novelo_core::{Library, NoteId, Problem, ProblemKind, Reader};
+use novelo_core::{Library, NoteId, OpenError, Problem, ProblemKind, Reader};
 use tempfile::TempDir;
 
 fn folder(files: &[(&str, &str)]) -> TempDir {
@@ -15,7 +15,7 @@ fn folder(files: &[(&str, &str)]) -> TempDir {
 }
 
 fn load(files: &[(&str, &str)]) -> Library {
-    Library::load(folder(files).path()).unwrap()
+    Library::open(folder(files).path()).unwrap()
 }
 
 fn date(date: &str) -> NaiveDateTime {
@@ -99,8 +99,10 @@ fn an_empty_folder_is_an_empty_library() {
 
 #[test]
 fn a_missing_folder_is_an_error() {
-    let error = Library::load("/nowhere/at/all").unwrap_err();
-    assert_eq!(error.path, Path::new("/nowhere/at/all"));
+    let error = Library::open("/nowhere/at/all").unwrap_err();
+    assert!(
+        matches!(error, OpenError::Unusable { path, .. } if path == Path::new("/nowhere/at/all"))
+    );
 }
 
 #[test]
@@ -115,7 +117,7 @@ fn ignores_everything_that_is_not_a_note() {
         fs::create_dir(folder.path().join(directory)).unwrap();
         fs::write(folder.path().join(directory).join("inside.md"), "no").unwrap();
     }
-    let library = Library::load(folder.path()).unwrap();
+    let library = Library::open(folder.path()).unwrap();
     assert_eq!(timeline(&library, Reader::Owner), ["note"]);
     assert_eq!(problems(&library), []);
 }
@@ -295,7 +297,7 @@ fn a_top_level_note_without_a_date_is_private() {
     let modified = fs::metadata(folder.path().join("plain.md")).unwrap();
     let modified: DateTime<Local> = modified.modified().unwrap().into();
 
-    let library = Library::load(folder.path()).unwrap();
+    let library = Library::open(folder.path()).unwrap();
     let invalid = ProblemKind::InvalidDate("yesterday".to_owned());
     assert_eq!(
         problems(&library),
@@ -359,7 +361,7 @@ fn a_missing_date_comes_from_the_filename_if_it_has_one() {
         ("2026-12-25T14-30-22-481093 copy.md", ""),
         ("2026-12-25T14-30-22-48.md", ""),
     ]);
-    let library = Library::load(folder.path()).unwrap();
+    let library = Library::open(folder.path()).unwrap();
     let date_of = |id| library.note(Reader::Owner, id).unwrap().date;
     for (id, expected) in [
         ("2026-12-25T14-30-22-481093", "2026-12-25T14:30:22.481093"),
@@ -399,7 +401,7 @@ fn a_note_with_broken_properties_is_shown_raw_and_read_only() {
     )
     .unwrap();
 
-    let library = Library::load(folder.path()).unwrap();
+    let library = Library::open(folder.path()).unwrap();
     for id in ["syntax", "twice", "list", "open", "latin1"] {
         assert!(is_top_level_and_private(&library, id), "{id}");
         let note = library.note(Reader::Owner, id).unwrap();
@@ -505,7 +507,7 @@ fn follows_links_to_files_but_not_to_folders() {
     )
     .unwrap();
     symlink(elsewhere.path(), folder.path().join("folder.md")).unwrap();
-    let library = Library::load(folder.path()).unwrap();
+    let library = Library::open(folder.path()).unwrap();
     assert_eq!(library.note(Reader::Owner, "link").unwrap().text, "linked");
     assert_eq!(timeline(&library, Reader::Owner), ["link"]);
     assert_eq!(problems(&library), []);
@@ -516,7 +518,7 @@ fn follows_links_to_files_but_not_to_folders() {
 fn a_file_that_cannot_be_read_does_not_stop_the_others() {
     let folder = folder(&[("note.md", "---\ndate: 2026-01-01\n---\n")]);
     std::os::unix::fs::symlink("/nowhere", folder.path().join("broken.md")).unwrap();
-    let library = Library::load(folder.path()).unwrap();
+    let library = Library::open(folder.path()).unwrap();
     assert_eq!(timeline(&library, Reader::Owner), ["note"]);
     let found = problems(&library);
     assert!(matches!(

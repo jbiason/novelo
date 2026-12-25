@@ -1,13 +1,13 @@
-//! Times loading a folder of notes. The target is 10,000 notes in under a
-//! second.
+//! Times loading, searching and changing a folder of notes. The target is to
+//! load 10,000 notes in under a second.
 //!
-//! With a folder as its argument, loads that one. Otherwise, creates 10,000
-//! notes in a temporary folder first.
+//! With a folder as its argument, only loads and searches that one. Otherwise,
+//! creates 10,000 notes in a temporary folder first.
 
 use std::{error::Error, fs, path::Path, time::Instant};
 
 use chrono::{Duration, NaiveDate};
-use novelo_core::{Library, Reader};
+use novelo_core::{Draft, Library, Reader};
 
 const NOTES: usize = 10_000;
 
@@ -17,20 +17,45 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let folder = tempfile::tempdir()?;
     create(folder.path())?;
-    measure(folder.path())
+    measure(folder.path())?;
+    measure_changes(folder.path())
 }
 
 fn measure(folder: &Path) -> Result<(), Box<dyn Error>> {
     for run in 1..=5 {
         let start = Instant::now();
-        let library = Library::load(folder)?;
+        let library = Library::open(folder)?;
         let elapsed = start.elapsed();
         let timeline = library.timeline(Reader::Owner);
         let notes: usize = timeline.iter().map(|thread| thread.followups + 1).sum();
         println!(
-            "run {run}: {notes} notes, {} threads, {elapsed:.1?}",
+            "load {run}: {notes} notes, {} threads, {elapsed:.1?}",
             timeline.len()
         );
+
+        let start = Instant::now();
+        let results = library.search(Reader::Owner, "dolor amét").len();
+        println!("search {run}: {results} results, {:.1?}", start.elapsed());
+    }
+    Ok(())
+}
+
+fn measure_changes(folder: &Path) -> Result<(), Box<dyn Error>> {
+    let mut library = Library::open(folder)?;
+    let draft = Draft {
+        text: "A new note".to_owned(),
+        ..Draft::default()
+    };
+    for run in 1..=5 {
+        let start = Instant::now();
+        let id = library.create(&draft, false)?;
+        println!("create {run}: {:.1?}", start.elapsed());
+
+        let note = library.note(Reader::Owner, id.as_str());
+        let version = note.ok_or("the new note isn't there")?.version;
+        let start = Instant::now();
+        library.delete_branch(id.as_str(), version)?;
+        println!("delete {run}: {:.1?}", start.elapsed());
     }
     Ok(())
 }

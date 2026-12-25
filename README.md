@@ -7,20 +7,20 @@ being filed in folders.
 Every note is a plain Markdown file in one folder, with its properties in the
 format Obsidian uses. There is no database.
 
-**Status:** early development. Only the part of the core library that reads
-notes exists; there is nothing to run yet.
+**Status:** early development. The core library reads, writes and searches
+notes, but there is no interface yet, so there is nothing to run.
 
 ## Layout
 
-- `core/` (`novelo-core`): note files, threads and visibility. It knows nothing
-  about any interface.
+- `core/` (`novelo-core`): note files, threads, visibility and search. It knows
+  nothing about any interface.
 
 ## Development
 
 ```sh
 cargo test
 cargo clippy --all-targets
-cargo run --release --example measure_load    # time loading 10,000 notes
+cargo run --release --example measure    # time 10,000 notes
 ```
 
 ## License
