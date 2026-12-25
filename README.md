@@ -33,6 +33,8 @@ starts. Deleted notes go to `.trash/`, inside the folder with the notes.
   nothing about any interface.
 - `web/` (`novelo-web`): the web interface, which is the `novelo` program.
 
+For how it works and why, see [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## Development
 
 ```sh
