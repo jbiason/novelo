@@ -256,8 +256,66 @@ def test(browser, novelo, screenshot):
     b.click(".indent-0 button", "Make private")
     b.expect(".public", [])
 
+    # The map, where everything stays in the map.
+    b.click(".views a", "Map")
+    boxes = ["Looking for a **motorbike** for long trips…",
+             "Test ride done", value, "Asked for three quotes"]
+    b.expect(".box", boxes)
+    b.expect(".selected strong", ["motorbike"])
+    b.click(".box", "Test ride done")
+    b.expect(".box[aria-current]", ["Test ride done"])
+    b.expect(".selected .text", ["Test ride done"])
+    assert b.run("return document.activeElement.textContent.trim()") == "Test ride done"
+    screenshot("map")
+    b.click(".selected .action", "+ Followup")
+    b.type(".panel textarea", "From the map")
+    b.click(".panel button", "Add followup")
+    b.expect(".selected .text", ["From the map"])
+    b.click(".selected .action", "Edit")
+    b.type(".panel textarea", "!")
+    b.click(".panel button", "Save")
+    b.expect(".selected .text", ["From the map!"])
+
+    # A map that doesn't fit stays where it was.
+    b.send("WebDriver:SetWindowRect", {"width": 420, "height": 900})
+    b.click(".box", "Asked for three quotes")
+    b.expect(".selected .text", ["Asked for three quotes"])
+    assert b.run("""const map = document.querySelector(".map").getBoundingClientRect();
+        const box = document.querySelector(".box[aria-current]").getBoundingClientRect();
+        return box.left >= map.left && box.right <= map.right""")
+    left = b.run("return document.querySelector('.map').scrollLeft")
+    assert left > 0
+    b.click(".selected .action", "Edit")
+    b.find(".panel")
+    assert b.run("return document.querySelector('.map').scrollLeft") == left
+    b.click(".panel .action", "Cancel")
+    b.send("WebDriver:SetWindowRect", {"width": 1000, "height": 900})
+    b.click(".box", "From the map!")
+    b.expect(".selected .text", ["From the map!"])
+    b.click(".selected .action", "Delete")
+    b.click(".panel button", "Delete")
+    b.expect(".selected .text", ["Test ride done"])
+    b.expect(".box", boxes)
+    b.click(".views a", "List")
+    b.expect(".indent-1 .text", ["Test ride done", "Asked for three quotes"])
+
+    # A deletion that is refused leaves the rest of the page alone.
+    b.click(".indent-0 .action", "Delete")
+    b.find(".panel")
+    file = novelo.file_with("motorbike**")
+    original = file.read_text()
+    file.write_text(original.replace("Looking", "Still looking"))
+    b.click(".panel button", "Delete")
+    b.find(".panel .error")
+    b.find(".new-note")
+    b.expect(".card .text", ["Another note"])
+    file.write_text(original)
+    b.click(".panel button", "Delete")
+    b.find(".panel .error")
+    b.click(".panel .action", "Cancel")
+
     # Back to a card, which expands with a click anywhere.
-    b.click(".collapse")
+    b.click(".views a", "Collapse")
     b.expect(".card .expand", ["3 followups"])
     b.click(".card .text strong")
     b.expect(".indent-1 .text", ["Test ride done", "Asked for three quotes"])
@@ -343,4 +401,5 @@ def main():
         novelo.close()
 
 
-main()
+if __name__ == "__main__":
+    main()

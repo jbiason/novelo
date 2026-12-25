@@ -396,6 +396,10 @@ async fn a_deletion_that_is_refused_asks_again() {
     let answer = site.submit("/notes/top/delete", &form, "/").await;
     assert_eq!(answer.status, StatusCode::CONFLICT);
     assert!(answer.body.contains("theirs") && answer.body.contains("Delete this note?"));
+    // The form expected the timeline, but this is only the thread.
+    assert!(answer.body.starts_with("<section"));
+    assert_eq!(answer.header("hx-retarget"), Some("closest .thread"));
+    assert_eq!(answer.header("hx-reswap"), Some("outerHTML"));
     assert!(site.exists("top.md"));
 }
 
@@ -419,6 +423,78 @@ async fn asks_before_making_a_thread_public() {
     let answer = site.post("/notes/undated/visibility", &form).await;
     assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(answer.body.contains("keeps it private"));
+}
+
+#[tokio::test]
+async fn a_thread_can_be_a_map() {
+    let site = Site::new(&THREAD);
+    assert!(
+        site.get("/notes/below")
+            .await
+            .body
+            .contains("href=\"/notes/below/map\"")
+    );
+    let page = site.get("/notes/one/map").await;
+    assert!(page.is_page());
+    assert_eq!(page.body.matches("<foreignObject").count(), 4);
+    assert_eq!(page.body.matches("aria-current").count(), 1);
+    // Only the selected note is shown in full.
+    assert_eq!(page.body.matches("<article").count(), 1);
+    assert!(page.body.contains("<p>first followup</p>"));
+    assert!(page.body.contains("href=\"/notes/below/map\""));
+    assert!(
+        page.body
+            .contains("href=\"/notes/one\" hx-get=\"/notes/one\">List")
+    );
+
+    let part = site.load("/notes/top/map", "/").await;
+    assert!(part.body.starts_with("<section class=\"thread with-map\""));
+    assert_eq!(part.header("hx-replace-url"), None);
+    let part = site.load("/notes/top/map", "/notes/one/map").await;
+    assert_eq!(part.header("hx-replace-url"), Some("/notes/top/map"));
+    assert_eq!(
+        site.get("/notes/other/map").await.status,
+        StatusCode::NOT_FOUND
+    );
+    // A single note has nothing to map.
+    let single = Site::new(&[("a.md", "text")]);
+    assert!(!single.get("/notes/a").await.body.contains("/map"));
+}
+
+#[tokio::test]
+async fn everything_done_in_the_map_stays_in_it() {
+    let site = Site::new(&THREAD);
+    let map = "class=\"thread with-map\"";
+    for action in ["follow-up", "edit", "delete"] {
+        let page = site.get(&format!("/notes/one/{action}?view=map")).await;
+        assert!(page.body.contains(map), "{action}");
+        let url = format!("action=\"/notes/one/{action}?view=map\"");
+        assert!(page.body.contains(&url), "{action}");
+        assert!(
+            page.body.contains("hx-get=\"/notes/one/map\" data-discard"),
+            "{action}"
+        );
+    }
+    let page = site.get("/notes/top/visibility?view=map").await;
+    assert!(
+        page.body
+            .contains("action=\"/notes/top/visibility?view=map\"")
+    );
+
+    let new = site
+        .submit("/notes/one/follow-up?view=map", "text=new+one", "/")
+        .await;
+    assert!(new.body.contains(map) && new.body.contains("<p>new one</p>"));
+    let answer = site
+        .submit("/notes/one/follow-up?view=map", "text=", "/")
+        .await;
+    assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(answer.body.contains(map));
+
+    let version = site.get("/notes/one/delete").await.version().to_owned();
+    let form = format!("what=branch&version={version}");
+    let answer = site.post("/notes/one/delete?view=map", &form).await;
+    assert_eq!(answer.header("location"), Some("/notes/top/map"));
 }
 
 #[tokio::test]

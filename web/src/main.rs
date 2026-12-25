@@ -4,6 +4,7 @@ mod app;
 mod assets;
 mod config;
 mod guard;
+mod map;
 mod markdown;
 #[cfg(test)]
 mod tests;

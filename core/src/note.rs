@@ -112,7 +112,7 @@ impl Note {
             true => cut,
             false => cut.rsplit_once(' ').map_or(cut, |(words, _)| words),
         };
-        format!("{cut}…")
+        format!("{}…", cut.trim_end_matches(['.', ',', ';', ':']))
     }
 }
 
@@ -523,6 +523,7 @@ mod tests {
             excerpt(&words),
             "ten chars ".repeat(6).trim_end().to_owned() + "…"
         );
+        assert_eq!(excerpt(&("x".repeat(58) + "., more")), "x".repeat(58) + "…");
         // This one would end in the middle of "chars".
         let expected = "xxx".to_owned() + &"ten chars ".repeat(5) + "ten…";
         assert_eq!(excerpt(&("xxx".to_owned() + &words)), expected);

@@ -21,7 +21,8 @@ use serde::{Deserialize, Deserializer, de};
 use crate::{
     assets::asset,
     guard::guard,
-    views::{self, NoteForm, Open, Selection, ThreadView, note_url},
+    views::MAP_QUERY,
+    views::{self, NoteForm, Open, Selection, ThreadView, note_url, view_url},
 };
 
 type App = Arc<RwLock<Library>>;
@@ -33,6 +34,7 @@ pub fn router(library: Library) -> Router {
         .route("/notes", post(create))
         .route("/notes/{id}", get(thread))
         .route("/notes/{id}/card", get(card))
+        .route("/notes/{id}/map", get(map))
         .route("/notes/{id}/follow-up", get(follow_up_form).post(follow_up))
         .route("/notes/{id}/edit", get(edit_form).post(edit))
         .route("/notes/{id}/delete", get(delete_form).post(delete))
@@ -60,6 +62,8 @@ struct Client {
     partial: bool,
     /// The page that is open, if `partial`.
     page: Uri,
+    /// Threads are being seen as maps.
+    map: bool,
 }
 
 impl<S: Sync> FromRequestParts<S> for Client {
@@ -71,6 +75,7 @@ impl<S: Sync> FromRequestParts<S> for Client {
         Ok(Self {
             partial: header("hx-request").is_some(),
             page: page.unwrap_or_default(),
+            map: parts.uri.query() == Some(MAP_QUERY),
         })
     }
 }
@@ -110,9 +115,24 @@ impl Client {
             open,
             highlight: highlight.then_some(id),
             in_timeline: self.is_in_timeline(),
+            map: self.map.then_some(id),
         };
         if self.partial {
-            view.draw().into_response()
+            let is_done = matches!(view.open, Open::Nothing);
+            let mut response = view.draw().into_response();
+            let headers = response.headers_mut();
+            // Deleting a top-level note expects the whole content, but not if
+            // it is refused.
+            headers.insert("hx-retarget", HeaderValue::from_static("closest .thread"));
+            headers.insert("hx-reswap", HeaderValue::from_static("outerHTML"));
+            // On its own page, the address is the one of what is shown.
+            if is_done
+                && !self.is_in_timeline()
+                && let Ok(url) = HeaderValue::from_str(&view_url(id, self.map))
+            {
+                headers.insert("hx-replace-url", url);
+            }
+            response
         } else {
             let title = thread.entries[0].note.excerpt();
             self.content(&title, views::thread_page(&view), None)
@@ -124,7 +144,7 @@ impl Client {
     fn changed_thread(&self, library: &Library, id: &str) -> Response {
         match self.partial {
             true => self.thread(library, id, Open::Nothing, true),
-            false => Redirect::to(&note_url(id)).into_response(),
+            false => Redirect::to(&view_url(id, self.map)).into_response(),
         }
     }
 
@@ -218,6 +238,14 @@ async fn problems(State(app): State<App>, client: Client) -> Response {
 async fn thread(State(app): State<App>, client: Client, Path(id): Path<String>) -> Response {
     // Expanding a thread isn't about any note in particular.
     client.thread(&read(&app), &id, Open::Nothing, !client.partial)
+}
+
+async fn map(State(app): State<App>, client: Client, Path(id): Path<String>) -> Response {
+    let client = Client {
+        map: true,
+        ..client
+    };
+    client.thread(&read(&app), &id, Open::Nothing, false)
 }
 
 /// A thread as it is in the timeline, before expanding it.
@@ -386,8 +414,9 @@ async fn delete(
     Form(input): Form<DeleteInput>,
 ) -> Response {
     let mut library = write(&app);
-    let thread = library.thread(Reader::Owner, &id);
-    let top = thread.map(|thread| thread.entries[0].note.id.clone());
+    let parent = library
+        .thread(Reader::Owner, &id)
+        .and_then(|thread| views::parent(&thread, &id).cloned());
     let result = match input.what {
         What::Note => library.delete_and_reattach(&id, input.version),
         What::Branch => library.delete_branch(&id, input.version),
@@ -395,17 +424,8 @@ async fn delete(
     // Even with an error, it can be gone: it was already deleted elsewhere, or
     // what couldn't be finished was something else.
     if !exists(&library, &id) {
-        return match top.filter(|top| exists(&library, top.as_str())) {
-            Some(top) => {
-                let mut response = client.changed_thread(&library, top.as_str());
-                if client.partial && !client.is_in_timeline() {
-                    // The page may be the one of a note that is gone.
-                    if let Ok(url) = HeaderValue::from_str(&note_url(top.as_str())) {
-                        response.headers_mut().insert("hx-replace-url", url);
-                    }
-                }
-                response
-            }
+        return match parent.filter(|parent| exists(&library, parent.as_str())) {
+            Some(parent) => client.changed_thread(&library, parent.as_str()),
             None => client.changed_timeline(&library, &client.selection()),
         };
     }

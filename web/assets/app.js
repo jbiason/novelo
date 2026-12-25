@@ -13,6 +13,23 @@ function count(form) {
   form.querySelector("button").disabled = left < 0 && text.value !== text.defaultValue;
 }
 
+/** Where the map was before it was drawn again. */
+let position = null;
+
+function showSelected(map) {
+  const selected = map.querySelector("[aria-current]");
+  if (position) {
+    map.scrollTo(position.left, position.top);
+    position = null;
+  } else {
+    // Its top is where the thread starts, but not the left side.
+    const box = selected.getBoundingClientRect();
+    const middle = box.left + box.width / 2 - map.getBoundingClientRect().left;
+    map.scrollTo(middle - map.clientWidth / 2, 0);
+  }
+  selected.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
 function prepare(element) {
   element.querySelectorAll("form[data-limit]").forEach(count);
   // To continue writing, and not to write before what is there.
@@ -20,6 +37,7 @@ function prepare(element) {
     text.setSelectionRange(text.value.length, text.value.length);
   });
   element.querySelector(".highlight")?.scrollIntoView({ block: "nearest" });
+  element.querySelectorAll(".map").forEach(showSelected);
 }
 
 function isUnsaved(form) {
@@ -49,6 +67,11 @@ document.addEventListener("click", ({ target }) => {
 
 addEventListener("beforeunload", (event) => {
   if (unsavedForms(document).length > 0) event.preventDefault();
+});
+
+document.addEventListener("htmx:beforeSwap", ({ detail }) => {
+  const map = detail.target.querySelector(".thread .map, :scope > .map");
+  position = map && { left: map.scrollLeft, top: map.scrollTop };
 });
 
 document.addEventListener("htmx:load", ({ detail }) => prepare(detail.elt));

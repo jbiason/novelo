@@ -2,12 +2,15 @@
 
 use maud::{DOCTYPE, Html, html};
 use novelo_core::{
-    Library, MAX_LENGTH, Note, Reader, SearchResult, Thread, ThreadEntry, ThreadSummary,
+    Library, MAX_LENGTH, Note, NoteId, Reader, SearchResult, Thread, ThreadEntry, ThreadSummary,
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 
-use crate::markdown;
+use crate::{
+    map::{BOX_HEIGHT, BOX_WIDTH, Map},
+    markdown,
+};
 
 /// How many threads are loaded at a time.
 const THREADS: usize = 50;
@@ -89,6 +92,8 @@ pub struct ThreadView<'a> {
     pub highlight: Option<&'a str>,
     /// Among other threads, and not on a page of its own.
     pub in_timeline: bool,
+    /// The note to show next to the map, if the thread is seen as one.
+    pub map: Option<&'a str>,
 }
 
 fn encode(text: &str) -> String {
@@ -104,8 +109,28 @@ pub fn note_url(id: &str) -> String {
     format!("/notes/{}", encode(id))
 }
 
-fn action_url(note: &Note, action: &str) -> String {
-    format!("{}/{action}", note_url(note.id.as_str()))
+/// The address of a thread as a list or as a map, with a note selected.
+pub fn view_url(id: &str, map: bool) -> String {
+    let url = note_url(id);
+    if map { format!("{url}/map") } else { url }
+}
+
+/// In the address of an action, to see the result in the map.
+pub const MAP_QUERY: &str = "view=map";
+
+fn action_url(note: &Note, action: &str, map: bool) -> String {
+    let url = format!("{}/{action}", note_url(note.id.as_str()));
+    if map {
+        format!("{url}?{MAP_QUERY}")
+    } else {
+        url
+    }
+}
+
+/// The note that another one follows.
+pub fn parent<'a>(thread: &Thread<'a>, id: &str) -> Option<&'a NoteId> {
+    let mut entries = thread.entries.iter();
+    entries.find(|entry| entry.note.id.as_str() == id)?.parent
 }
 
 pub fn page(title: &str, content: &Html) -> Html {
@@ -249,7 +274,7 @@ fn draw_card(library: &Library, thread: &ThreadSummary) -> Html {
                     @if thread.followups > 0 {
                         a.expand href=(url) hx-get=(url) { (count(thread.followups, "followup")) }
                     }
-                    (actions(thread.note, Some(thread.public)))
+                    (actions(thread.note, Some(thread.public), false))
                 }
             }
         }
@@ -265,36 +290,94 @@ pub fn thread_page(view: &ThreadView) -> Html {
 
 impl ThreadView<'_> {
     pub fn draw(&self) -> Html {
-        let top = self.thread.entries[0].note;
         html! {
-            section.thread hx-target="this" hx-swap="outerHTML" {
-                @if self.in_timeline {
-                    a.collapse href="/" hx-get=(action_url(top, "card")) { "Collapse" }
-                }
-                @for (index, entry) in self.thread.entries.iter().enumerate() {
-                    (self.note(index, entry))
+            section.thread.with-map[self.map.is_some()] hx-target="this" hx-swap="outerHTML" {
+                (self.views())
+                @if let Some(selected) = self.map {
+                    (self.draw_map(selected))
+                } @else {
+                    @for (index, entry) in self.thread.entries.iter().enumerate() {
+                        (self.note(index, entry))
+                    }
                 }
             }
         }
     }
 
+    /// The other ways to see the thread.
+    fn views(&self) -> Html {
+        let top = self.thread.entries[0].note;
+        let has_followups = self.thread.entries.len() > 1;
+        // Changing between them keeps the same note.
+        let selected = self.map.or(self.highlight).unwrap_or(top.id.as_str());
+        let other = view_url(selected, self.map.is_none());
+        html! {
+            @if has_followups || self.in_timeline || self.map.is_some() {
+                nav.views {
+                    @if self.map.is_some() {
+                        a href=(other) hx-get=(other) { "List" }
+                    } @else if has_followups {
+                        a href=(other) hx-get=(other) { "Map" }
+                    }
+                    @if self.in_timeline {
+                        a href="/" hx-get=(action_url(top, "card", false)) { "Collapse" }
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_map(&self, selected: &str) -> Html {
+        let entries = &self.thread.entries;
+        let map = Map::new(self.thread);
+        let selected = entries
+            .iter()
+            .position(|entry| entry.note.id.as_str() == selected);
+        let selected = selected.unwrap_or(0);
+        html! {
+            div.map {
+                svg width=(map.width) height=(map.height) role="group" aria-label="Map" {
+                    path d=(map.lines()) {}
+                    @for (index, (entry, place)) in entries.iter().zip(&map.places).enumerate() {
+                        @let url = view_url(entry.note.id.as_str(), true);
+                        foreignObject x=(place.x) y=(place.y) width=(BOX_WIDTH)
+                            height=(BOX_HEIGHT) {
+                            // With an ID, it keeps the focus after selecting it.
+                            a.box id={ "box-" (entry.note.id) } href=(url) hx-get=(url)
+                                aria-current=[(index == selected).then_some("true")] {
+                                span { (entry.note.excerpt()) }
+                            }
+                        }
+                    }
+                }
+            }
+            div.selected { (self.note(selected, &entries[selected])) }
+        }
+    }
+
     fn note(&self, index: usize, entry: &ThreadEntry) -> Html {
+        let is_map = self.map.is_some();
         let note = entry.note;
         let id = note.id.as_str();
         let public = (entry.depth == 0).then_some(self.thread.public);
-        let indent = entry.depth.min(MAX_INDENT);
-        let parent = entry.parent.filter(|_| entry.depth > MAX_INDENT);
+        let indent = if is_map {
+            0
+        } else {
+            entry.depth.min(MAX_INDENT)
+        };
+        let parent = entry.parent.filter(|_| entry.depth > MAX_INDENT && !is_map);
         let parent = parent.and_then(|id| self.library.note(Reader::Owner, id.as_str()));
+        let is_highlighted = self.highlight == Some(id) && !is_map;
         html! {
-            article.note.{ "indent-" (indent) }.highlight[self.highlight == Some(id)] {
+            article.note.{ "indent-" (indent) }.highlight[is_highlighted] {
                 @if let Some(parent) = parent {
                     p.parent { "Follows “" (parent.excerpt()) "”" }
                 }
                 (note_text(self.library, note, public == Some(true)))
-                footer { (details(note)) (actions(note, public)) }
+                footer { (details(note)) (actions(note, public, is_map)) }
                 @match &self.open {
                     Open::FollowUp(open, form) if *open == id => { (self.follow_up(note, form)) }
-                    Open::Edit(open, form) if *open == id => { (edit(note, form)) }
+                    Open::Edit(open, form) if *open == id => { (self.edit(note, form)) }
                     Open::Delete(open, error) if *open == id => {
                         (self.delete(index, entry, error.as_deref()))
                     }
@@ -306,8 +389,17 @@ impl ThreadView<'_> {
         }
     }
 
+    fn action_url(&self, note: &Note, action: &str) -> String {
+        action_url(note, action, self.map.is_some())
+    }
+
+    fn cancel(&self, note: &Note) -> Html {
+        let url = view_url(note.id.as_str(), self.map.is_some());
+        html! { a.action href=(url) hx-get=(url) data-discard { "Cancel" } }
+    }
+
     fn follow_up(&self, note: &Note, form: &NoteForm) -> Html {
-        let url = action_url(note, "follow-up");
+        let url = self.action_url(note, "follow-up");
         html! {
             form.panel action=(url) method="post" hx-post=(url) hx-disabled-elt="find button"
                 data-limit=(MAX_LENGTH) {
@@ -319,8 +411,26 @@ impl ThreadView<'_> {
                 div.row {
                     (tags_field(form))
                     output.counter {}
-                    (cancel(note))
+                    (self.cancel(note))
                     button { "Add followup" }
+                }
+            }
+        }
+    }
+
+    fn edit(&self, note: &Note, form: &NoteForm) -> Html {
+        let url = self.action_url(note, "edit");
+        html! {
+            form.panel action=(url) method="post" hx-post=(url) hx-disabled-elt="find button"
+                data-limit=(MAX_LENGTH) {
+                (error(form.error.as_deref()))
+                (version(note))
+                (fields(form, "Text", true))
+                div.row {
+                    (tags_field(form))
+                    output.counter {}
+                    (self.cancel(note))
+                    button { "Save" }
                 }
             }
         }
@@ -328,7 +438,7 @@ impl ThreadView<'_> {
 
     fn delete(&self, index: usize, entry: &ThreadEntry, problem: Option<&str>) -> Html {
         let note = entry.note;
-        let url = action_url(note, "delete");
+        let url = self.action_url(note, "delete");
         let after = self.thread.entries[index + 1..].iter();
         let below = after.take_while(|other| other.depth > entry.depth).count();
         let is_top = entry.depth == 0;
@@ -361,13 +471,13 @@ impl ThreadView<'_> {
                         }
                     }
                 }
-                div.row { (cancel(note)) button.danger { "Delete" } }
+                div.row { (self.cancel(note)) button.danger { "Delete" } }
             }
         }
     }
 
     fn publish(&self, note: &Note) -> Html {
-        let url = action_url(note, "visibility");
+        let url = self.action_url(note, "visibility");
         html! {
             form.panel action=(url) method="post" hx-post=(url) hx-disabled-elt="find button" {
                 p { strong { "Make this thread public?" } }
@@ -381,7 +491,7 @@ impl ThreadView<'_> {
                 }
                 (version(note))
                 input type="hidden" name="public" value="true";
-                div.row { (cancel(note)) button { "Make public" } }
+                div.row { (self.cancel(note)) button { "Make public" } }
             }
         }
     }
@@ -418,9 +528,9 @@ fn details(note: &Note) -> Html {
 }
 
 /// `public` is only there for a top-level note.
-fn actions(note: &Note, public: Option<bool>) -> Html {
+fn actions(note: &Note, public: Option<bool>, map: bool) -> Html {
     let action = |action: &str, name: &str| {
-        let url = action_url(note, action);
+        let url = action_url(note, action, map);
         html! { a.action href=(url) hx-get=(url) { (name) } }
     };
     html! {
@@ -428,7 +538,7 @@ fn actions(note: &Note, public: Option<bool>) -> Html {
             @if !note.read_only {
                 @match public {
                     Some(true) => {
-                        @let url = action_url(note, "visibility");
+                        @let url = action_url(note, "visibility", map);
                         form action=(url) method="post" hx-post=(url)
                             hx-disabled-elt="find button" {
                             (version(note))
@@ -447,31 +557,8 @@ fn actions(note: &Note, public: Option<bool>) -> Html {
     }
 }
 
-fn edit(note: &Note, form: &NoteForm) -> Html {
-    let url = action_url(note, "edit");
-    html! {
-        form.panel action=(url) method="post" hx-post=(url) hx-disabled-elt="find button"
-            data-limit=(MAX_LENGTH) {
-            (error(form.error.as_deref()))
-            (version(note))
-            (fields(form, "Text", true))
-            div.row {
-                (tags_field(form))
-                output.counter {}
-                (cancel(note))
-                button { "Save" }
-            }
-        }
-    }
-}
-
 fn version(note: &Note) -> Html {
     html! { input type="hidden" name="version" value=(note.version); }
-}
-
-fn cancel(note: &Note) -> Html {
-    let url = note_url(note.id.as_str());
-    html! { a.action href=(url) hx-get=(url) data-discard { "Cancel" } }
 }
 
 fn fields(form: &NoteForm, label: &str, focus: bool) -> Html {
