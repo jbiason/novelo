@@ -1,0 +1,16 @@
+[package]
+name = "novelo-core"
+description = "The note files and threads of Novelo, a microblog-style note-taking application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["std", "clock"] }
+thiserror = "2.0.24"
+unicode-segmentation = "1.14.0"
+yaml_serde = "0.10.7"
+
+[dev-dependencies]
+proptest = "1.12.0"
+tempfile = "3.27.0"
