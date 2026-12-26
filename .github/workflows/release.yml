@@ -1,0 +1,55 @@
+# Publishes a release with a static Linux binary when a version tag, such as
+# v0.1.0, is pushed. The tag has to match the version in Cargo.toml.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches the version
+        run: |
+          id=$(cargo pkgid --locked -p novelo-web)
+          version=${id##*[@#]}
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has version $version"
+            exit 1
+          fi
+
+      - name: Install the musl target
+        run: rustup target add "$TARGET"
+
+      - name: Test
+        run: cargo test --locked --target "$TARGET"
+
+      - name: Build
+        run: cargo build --locked --release --target "$TARGET" -p novelo-web
+
+      - name: Package
+        run: |
+          name="novelo-$GITHUB_REF_NAME-$TARGET"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/novelo" README.md LICENSE "dist/$name/"
+          cd dist
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 \
+            --verify-tag --title "Novelo $GITHUB_REF_NAME" --generate-notes

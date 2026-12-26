@@ -12,6 +12,10 @@ login yet, so it can't be opened from anywhere else.
 
 ## Using it
 
+Each [release](https://github.com/jbiason/novelo/releases) has a program for
+Linux on x86-64, which doesn't need anything else installed. Extract it and run
+`./novelo`. Or, to build it from the source:
+
 ```sh
 cargo run --release
 ```
@@ -47,6 +51,10 @@ cargo run --release --example measure    # time 10,000 notes
 ```
 
 `web/assets/htmx.min.js` is [htmx](https://htmx.org) 2.0.11, unchanged.
+
+To make a release, change `version` in `Cargo.toml`, build, so `Cargo.lock` has
+it too, and commit both. Then push a tag with that version, such as `v0.1.0`:
+GitHub tests it, builds it and publishes the release.
 
 ## License
 
