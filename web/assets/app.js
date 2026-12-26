@@ -54,6 +54,17 @@ document.addEventListener("input", ({ target }) => {
   if (form) count(form);
 });
 
+// Ctrl+Enter saves the note, from any of its fields.
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || !event.ctrlKey || event.isComposing) return;
+  if (!event.target.matches("textarea, input")) return;
+  const form = event.target.closest("form[data-limit]");
+  if (!form) return;
+  event.preventDefault();
+  // Unlike submitting the form, this does nothing while the button is disabled.
+  form.querySelector("button").click();
+});
+
 document.addEventListener("change", ({ target }) => {
   if (target.matches("[data-submit]")) target.form.requestSubmit();
 });

@@ -24,6 +24,8 @@ Then open <http://127.0.0.1:8085>. Notes are kept in
 | `--notes-dir` | `NOVELO_NOTES_DIR` | `notes_dir = "/path/to/notes"` |
 | `--listen` | `NOVELO_LISTEN` | `listen = "127.0.0.1:8085"` |
 
+While writing a note, <kbd>Ctrl</kbd>+<kbd>Enter</kbd> saves it.
+
 Notes can also be changed with any editor, but Novelo only reads them when it
 starts. Deleted notes go to `.trash/`, inside the folder with the notes.
 

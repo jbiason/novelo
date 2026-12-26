@@ -206,6 +206,22 @@ def test(browser, novelo, screenshot):
     b.expect(".card .tag", ["#motorbike", "#trips"])
     assert b.run("return document.querySelector('.new-note textarea').value") == ""
 
+    # Ctrl+Enter also adds a note, but not one that is too long.
+    ctrl_enter = "\ue009\ue007"
+    b.run("""const text = document.querySelector("textarea"); text.value = "x".repeat(501);
+        text.dispatchEvent(new Event("input", {bubbles: true}))""")
+    b.type(".new-note textarea", ctrl_enter)
+    assert b.run("return document.querySelector('.new-note textarea').value") == "x" * 501
+    b.run("""const text = document.querySelector("textarea"); text.value = "";
+        text.dispatchEvent(new Event("input", {bubbles: true}))""")
+    b.type(".new-note textarea", "Added by keyboard" + ctrl_enter)
+    b.expect(".card:first-of-type .text", ["Added by keyboard"])
+    assert len(list(novelo.notes.glob("*.md"))) == 3
+    b.click(".card:first-of-type .action", "Delete")
+    b.click(".panel button", "Delete")
+    b.expect(".card strong", ["motorbike"])
+    wait_for("the note to be deleted", lambda: len(b.texts(".card")) == 2)
+
     # Followups, from the card and then inside the thread.
     b.click(".card:first-of-type .action", "+ Followup")
     b.find(".panel textarea")
@@ -247,6 +263,18 @@ def test(browser, novelo, screenshot):
     screenshot("conflict")
     b.click(".panel button", "Save")
     b.expect(".indent-2.highlight .text", [value])
+
+    # Ctrl+Enter saves, from the text or the tags, when following up and editing.
+    b.click(".indent-2 .action", "+ Followup")
+    b.type(".panel textarea", "By keyboard" + ctrl_enter)
+    b.expect(".indent-3.highlight .text", ["By keyboard"])
+    b.click(".indent-3 .action", "Edit")
+    b.type(".panel [name=tags]", "keys" + ctrl_enter)
+    b.expect(".indent-3 .tag", ["#keys"])
+    b.expect(".panel", [])
+    b.click(".indent-3 .action", "Delete")
+    b.click(".panel button", "Delete")
+    b.expect(".indent-3", [])
 
     # Public and private.
     b.click(".indent-0 .action", "Make public")
