@@ -22,7 +22,7 @@ use crate::{
     assets::asset,
     guard::guard,
     views::MAP_QUERY,
-    views::{self, NoteForm, Open, Selection, ThreadView, note_url, view_url},
+    views::{self, Field, NoteForm, Open, Selection, ThreadView, note_url, view_url},
 };
 
 type App = Arc<RwLock<Library>>;
@@ -134,7 +134,7 @@ impl Client {
             }
             response
         } else {
-            let title = thread.entries[0].note.excerpt();
+            let title = thread.entries[0].note.label();
             self.content(&title, views::thread_page(&view), None)
         }
     }
@@ -162,7 +162,7 @@ impl Client {
     fn orphan_text(&self, library: &Library, input: NoteInput) -> Response {
         let error = "The note was deleted elsewhere. What you wrote is here, and you can add it \
                      as a new note.";
-        let form = input.into_form(error.to_owned());
+        let form = input.into_form(error.to_owned(), Field::Text);
         let content = views::timeline(library, &Selection::default(), &form);
         let response = self.content("Novelo", content, Some("/"));
         (StatusCode::CONFLICT, response).into_response()
@@ -185,6 +185,8 @@ fn status(error: &WriteError) -> StatusCode {
         WriteError::ReadOnly
         | WriteError::NotTopLevel
         | WriteError::CannotBePublic
+        | WriteError::InvalidTitle(_)
+        | WriteError::TitleTaken(_)
         | WriteError::Empty
         | WriteError::TooLong(_)
         | WriteError::InvalidTag(_) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -261,6 +263,8 @@ async fn card(State(app): State<App>, client: Client, Path(id): Path<String>) ->
 /// What the user wrote, exactly as typed.
 #[derive(Debug, Deserialize)]
 struct NoteInput {
+    #[serde(default)]
+    title: String,
     text: String,
     #[serde(default)]
     tags: String,
@@ -270,23 +274,37 @@ impl NoteInput {
     fn draft(&self) -> Draft {
         let tags = self.tags.split([',', ' ']).filter(|tag| !tag.is_empty());
         Draft {
+            title: self.title.clone(),
             text: self.text.clone(),
             tags: tags.map(str::to_owned).collect(),
         }
     }
 
-    fn into_form(self, error: String) -> NoteForm {
+    fn into_form(self, error: String, focus: Field) -> NoteForm {
         NoteForm {
+            title: self.title,
             text: self.text,
             tags: self.tags,
             public: false,
+            focus: Some(focus),
             error: Some(error),
         }
+    }
+
+    /// The form to try again, at the field that has to change.
+    fn refused(self, error: &WriteError) -> NoteForm {
+        let focus = match error {
+            WriteError::InvalidTitle(_) | WriteError::TitleTaken(_) => Field::Title,
+            _ => Field::Text,
+        };
+        self.into_form(message(error), focus)
     }
 }
 
 #[derive(Debug, Deserialize)]
 struct CreateInput {
+    #[serde(default)]
+    title: String,
     text: String,
     #[serde(default)]
     tags: String,
@@ -299,15 +317,20 @@ async fn create(
     client: Client,
     Form(input): Form<CreateInput>,
 ) -> Response {
-    let CreateInput { text, tags, public } = input;
-    let input = NoteInput { text, tags };
+    let CreateInput {
+        title,
+        text,
+        tags,
+        public,
+    } = input;
+    let input = NoteInput { title, text, tags };
     let mut library = write(&app);
     match library.create(&input.draft(), public) {
         Ok(_) => client.changed_timeline(&library, &Selection::default()),
         Err(error) => {
             let form = NoteForm {
                 public,
-                ..input.into_form(message(&error))
+                ..input.refused(&error)
             };
             let content = views::timeline(&library, &Selection::default(), &form);
             let response = client.content("Novelo", content, Some("/"));
@@ -321,7 +344,11 @@ async fn follow_up_form(
     client: Client,
     Path(id): Path<String>,
 ) -> Response {
-    let open = Open::FollowUp(&id, NoteForm::default());
+    let form = NoteForm {
+        focus: Some(Field::Title),
+        ..NoteForm::default()
+    };
+    let open = Open::FollowUp(&id, form);
     client.thread(&read(&app), &id, open, false)
 }
 
@@ -336,7 +363,7 @@ async fn follow_up(
         Ok(new) => client.changed_thread(&library, new.as_str()),
         Err(_) if !exists(&library, &id) => client.orphan_text(&library, input),
         Err(error) => {
-            let open = Open::FollowUp(&id, input.into_form(message(&error)));
+            let open = Open::FollowUp(&id, input.refused(&error));
             let response = client.thread(&library, &id, open, false);
             (status(&error), response).into_response()
         }
@@ -345,12 +372,14 @@ async fn follow_up(
 
 async fn edit_form(State(app): State<App>, client: Client, Path(id): Path<String>) -> Response {
     let library = read(&app);
-    let Some(note) = library.note(Reader::Owner, &id) else {
+    let Some(draft) = library.draft(Reader::Owner, &id) else {
         return client.not_found();
     };
     let form = NoteForm {
-        text: note.text.clone(),
-        tags: note.tags.join(" "),
+        title: draft.title,
+        text: draft.text,
+        tags: draft.tags.join(" "),
+        focus: Some(Field::Text),
         ..NoteForm::default()
     };
     client.thread(&library, &id, Open::Edit(&id, form), false)
@@ -360,6 +389,8 @@ async fn edit_form(State(app): State<App>, client: Client, Path(id): Path<String
 struct EditInput {
     #[serde(deserialize_with = "version")]
     version: Version,
+    #[serde(default)]
+    title: String,
     text: String,
     #[serde(default)]
     tags: String,
@@ -374,15 +405,17 @@ async fn edit(
     let mut library = write(&app);
     let EditInput {
         version,
+        title,
         text,
         tags,
     } = input;
-    let input = NoteInput { text, tags };
+    let input = NoteInput { title, text, tags };
     match library.edit(&id, version, &input.draft()) {
-        Ok(()) => client.changed_thread(&library, &id),
+        // With another title, it is somewhere else.
+        Ok(new) => client.changed_thread(&library, new.as_str()),
         Err(_) if !exists(&library, &id) => client.orphan_text(&library, input),
         Err(error) => {
-            let open = Open::Edit(&id, input.into_form(message(&error)));
+            let open = Open::Edit(&id, input.refused(&error));
             let response = client.thread(&library, &id, open, false);
             (status(&error), response).into_response()
         }

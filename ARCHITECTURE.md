@@ -9,7 +9,7 @@ Novelo, see [README.md](README.md).
 ## Overview
 
 Novelo is a single-user application for short notes, written like a microblog.
-A note has no title and up to 500 characters. You continue a thought by adding
+A note has a title and up to 500 characters. You continue a thought by adding
 a *followup* to a note. Any note can have several, so notes grow into trees.
 
 - A **note** is one Markdown file.
@@ -35,10 +35,12 @@ and turns Markdown into HTML.
 
 ## The note files
 
+`Bikes/Test ride.md`:
+
 ```
 ---
 date: 2026-12-26T09:12:05
-parent: "[[2026-12-25T14-30-22-481093]]"
+parent: "[[Bikes/Looking for one]]"
 tags:
   - motorbike
 ---
@@ -52,18 +54,28 @@ Test ride done. Too heavy in the city, great on the road.
 | `tags` | Optional, with Obsidian's rules for what a tag can be. |
 | `public` | `true` makes the thread public. Only matters on a top-level note. |
 
-- **The filename is the ID**, and it never changes, so links and addresses don't
-  break. New notes are named after the local time, down to the microsecond, with
-  `-` instead of `:`, which Windows doesn't allow. Files added by hand can have
-  any name.
+- **The path is the title and the ID.** `Thoughts/Titles in Notes` is the file
+  `Titles in Notes.md` in the folder `Thoughts`, which is created if it doesn't
+  exist. So there can't be two notes with the same title in a folder, and a title
+  can't have what some system doesn't allow in filenames, such as `?` or `:`.
+  Files added by hand can have any name, and keep it until their title is changed.
+- **Followups are in the folder of their parent**, so their titles can't have `/`.
+  Moving a note to another folder also moves the followups next to it, and theirs.
+  Those that were put elsewhere by hand stay there.
+- **Another title is another ID.** The `parent` of the followups is updated, but
+  not links in the text, and the note's old address stops working.
+- **Older notes have no title.** They are named after their date, such as
+  `2026-12-25T14-30-22-481093`. They are shown without a title until they get one.
+- **Dates have whole seconds**, as in Obsidian. A note made in the same second as
+  another gets the next one, so that they stay in order.
 - **Only `parent` is stored.** Followups are found from it, so the two sides of
   a link can't disagree. A link in the text never affects a thread.
 - **What Novelo doesn't know stays.** Other properties and their order are kept,
   and the properties are only written again if one of them changes.
-- **URLs don't count** towards the 500 characters. A character is what a person
-  would call one, so an emoji counts once.
-- **The folder is flat.** Subfolders, hidden files and anything that isn't `.md`
-  are ignored, so it can also be opened as an Obsidian vault. Novelo keeps two
+- **URLs don't count** towards the 500 characters, and neither does the title. A
+  character is what a person would call one, so an emoji counts once.
+- **Hidden files and folders, links to folders and anything that isn't `.md`** are
+  ignored, so the notes folder can also be an Obsidian vault. Novelo keeps two
   folders of its own in it: `.trash/`, with deleted notes, and `.novelo/`, with
   the lock, the journal and files still being written.
 
@@ -90,8 +102,9 @@ well as possible and listed as a *problem*. When in doubt, it is private.
 - `store`: the folder on disk: the lock, safe writes, the trash and the journal.
 - `note`: a single note: its ID, its version, and turning a file into a note and
   changes into a file.
+- `title`: which titles can name a file, and the ID that they give.
 - `length`: counting characters.
-- `search`: finding words, ignoring case and accents.
+- `search`: finding words in titles and texts, ignoring case and accents.
 - `problem`: what can be wrong with a file.
 
 ### Reading
@@ -117,16 +130,19 @@ about 0.2 s and a change under 20 ms (`core/examples/measure.rs`).
   file is different by then. The library then has the current one, to show next
   to what the user wrote.
 - **Safe writes:** a file is written under a temporary name and renamed into
-  place, so there is never half a note. A new note never replaces a file; if the
-  name is taken, it gets the next microsecond.
-- **The journal:** a deletion can change several files. Its steps are recorded
-  in `.novelo/journal` first, and an interrupted one is finished before the next
-  change or when the folder is opened. The steps say what to do and not what to
-  write, and do nothing if already done, so they can be repeated, and notes
-  edited in between are safe.
+  place, so there is never half a note. A note never replaces another file; if
+  the title is taken, it is refused.
+- **The journal:** a deletion or a new title can change several files. Its steps
+  are recorded in `.novelo/journal` first, and an interrupted one is finished
+  before the next change or when the folder is opened. The steps say what to do
+  and not what to write, and do nothing if already done, so they can be
+  repeated, and notes edited in between are safe.
+- **A new title** is checked first, together with everything that has to move.
+  Then the text and tags are saved, and only then are files renamed, so what was
+  written is never lost.
 - **Deleting** is either the whole branch, or only the note, with its followups
   moving to its parent. Without a parent, they become threads with the same
-  visibility.
+  visibility. The trash has no folders. The ones that become empty stay.
 - **One process per folder**, with a lock that the system releases if Novelo
   crashes.
 
@@ -147,8 +163,9 @@ Axum serves it, Maud writes the HTML and htmx updates parts of the page.
 - `map`: where each box of the map goes.
 - `markdown`: notes as HTML. It comes from Loom.
 - `assets`: the CSS and JavaScript, which are part of the binary.
-- `assets/app.js`: conveniences, such as the character counter, clicking
-  anywhere on a card and warning about unsaved text.
+- `assets/app.js`: conveniences, such as the character counter, going from the
+  title to the text with Enter, clicking anywhere on a card and warning about
+  unsaved text.
 - `assets/length.js`: the core's character count again, for the counter.
 
 ### Pages and htmx
@@ -204,7 +221,7 @@ These always apply:
 
 - **Core:** next to the code, and in `core/tests/` for whole folders. Random
   sequences of changes have to give the same threads as reading the folder
-  again, and deletions are interrupted after each step.
+  again, and deletions and renames are interrupted after each step.
 - **Web:** `web/src/tests.rs` makes requests to the router, without a network.
 - **Browser:** `web/tests/browser.py` uses the program in Firefox, for what
   needs scripts. It only needs Python and Firefox, and `cargo test` doesn't run
@@ -214,8 +231,9 @@ These always apply:
 
 ## Decisions
 
-- **No titles.** Notes are posts, and a title is one more thing to think of. The
-  cost is that a list of files only shows timestamps.
+- **Titles.** At first notes had none, as it is one more thing to think of, but
+  then a list of files only showed timestamps. The title is only in the filename,
+  not in a property, so the two can't disagree.
 - **No index file.** Reading everything is fast enough, and an index could
   disagree with the files. If it ever becomes slow, a cache has to be safe to
   delete.

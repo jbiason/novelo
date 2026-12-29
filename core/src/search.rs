@@ -8,6 +8,9 @@ use crate::Note;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchResult<'a> {
     pub note: &'a Note,
+    /// The parts of the title that match, as in `matches`. This is the whole
+    /// title, with the folder, which is the same as the note's ID.
+    pub title_matches: Vec<Range<usize>>,
     /// The parts of the text that match, in bytes. They are in order and don't
     /// overlap.
     pub matches: Vec<Range<usize>>,
@@ -26,34 +29,43 @@ impl Query {
         }
     }
 
-    /// Where the words are in a text, or `None` unless all of them are.
-    pub fn find(&self, text: &str) -> Option<Vec<Range<usize>>> {
+    /// Where the words are in each text, or `None` unless every word is in one
+    /// of them.
+    pub fn find<const N: usize>(&self, texts: [&str; N]) -> Option<[Vec<Range<usize>>; N]> {
         if self.words.is_empty() {
             return None;
         }
-        let (folded, positions) = fold(text);
-        let mut matches = Vec::new();
+        let folded = texts.map(fold);
+        let mut matches = texts.map(|_| Vec::new());
         for word in &self.words {
-            let before = matches.len();
-            matches.extend(
-                folded
-                    .match_indices(word.as_str())
-                    .map(|(start, _)| original_range(text, &positions, start..start + word.len())),
-            );
-            if matches.len() == before {
+            let mut found = false;
+            for ((text, (folded, positions)), matches) in
+                texts.iter().zip(&folded).zip(&mut matches)
+            {
+                for (start, _) in folded.match_indices(word.as_str()) {
+                    matches.push(original_range(text, positions, start..start + word.len()));
+                    found = true;
+                }
+            }
+            if !found {
                 return None;
             }
         }
-        matches.sort_by_key(|range| (range.start, range.end));
-        matches.dedup_by(|next, previous| {
-            let overlap = next.start < previous.end;
-            if overlap {
-                previous.end = previous.end.max(next.end);
-            }
-            overlap
-        });
-        Some(matches)
+        Some(matches.map(join))
     }
+}
+
+/// Puts matches in order and joins those that overlap.
+fn join(mut matches: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    matches.sort_by_key(|range| (range.start, range.end));
+    matches.dedup_by(|next, previous| {
+        let overlap = next.start < previous.end;
+        if overlap {
+            previous.end = previous.end.max(next.end);
+        }
+        overlap
+    });
+    matches
 }
 
 /// A text without case or accents and, for each of its bytes, the position of
@@ -92,7 +104,7 @@ mod tests {
     use super::*;
 
     fn find<'a>(query: &str, text: &'a str) -> Option<Vec<&'a str>> {
-        let matches = Query::new(query).find(text)?;
+        let [matches] = Query::new(query).find([text])?;
         Some(matches.into_iter().map(|range| &text[range]).collect())
     }
 
@@ -115,6 +127,21 @@ mod tests {
         );
         assert_eq!(find("test light", "Too heavy. Test: done"), None);
         assert_eq!(find("eav", "Too heavy"), Some(vec!["eav"]));
+    }
+
+    #[test]
+    fn words_can_be_in_different_texts() {
+        let texts = ["Motorbikes", "too heavy"];
+        let find = |query: &str| {
+            let [title, text] = Query::new(query).find(texts)?;
+            let words = |text: &'static str, matches: Vec<Range<usize>>| -> Vec<&str> {
+                matches.into_iter().map(|range| &text[range]).collect()
+            };
+            Some((words(texts[0], title), words(texts[1], text)))
+        };
+        assert_eq!(find("heavy motor"), Some((vec!["Motor"], vec!["heavy"])));
+        assert_eq!(find("o"), Some((vec!["o", "o"], vec!["o", "o"])));
+        assert_eq!(find("heavy car"), None);
     }
 
     #[test]

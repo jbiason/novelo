@@ -46,7 +46,9 @@ impl Site {
     fn new(files: &[(&str, &str)]) -> Self {
         let folder = tempfile::tempdir().unwrap();
         for (name, content) in files {
-            fs::write(folder.path().join(name), content).unwrap();
+            let path = folder.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
         }
         let router = router(Library::open(folder.path()).unwrap());
         Self { folder, router }
@@ -226,12 +228,14 @@ async fn what_does_not_exist_is_not_found() {
 async fn adds_notes_with_and_without_htmx() {
     let site = Site::new(&[]);
     let answer = site
-        .post("/notes", "text=first&tags=%23a%2C+b&public=true")
+        .post("/notes", "title=one&text=first&tags=%23a%2C+b&public=true")
         .await;
     assert_eq!(answer.status, StatusCode::SEE_OTHER);
     assert_eq!(answer.header("location"), Some("/"));
 
-    let answer = site.submit("/notes", "text=second&tags=", "/?tag=a").await;
+    let answer = site
+        .submit("/notes", "title=two&text=second&tags=", "/?tag=a")
+        .await;
     assert_eq!(answer.status, StatusCode::OK);
     assert!(!answer.is_page());
     assert_eq!(answer.header("hx-push-url"), Some("/"));
@@ -240,7 +244,7 @@ async fn adds_notes_with_and_without_htmx() {
     assert!(answer.body.contains("#a") && answer.body.contains("#b"));
     assert_eq!(answer.body.matches("class=\"public\"").count(), 1);
 
-    let answer = site.submit("/notes", "text=third", "/").await;
+    let answer = site.submit("/notes", "title=three&text=third", "/").await;
     assert_eq!(answer.header("hx-push-url"), None);
 }
 
@@ -251,7 +255,7 @@ async fn a_text_that_cannot_be_saved_stays_in_the_form() {
     let edit = site.get("/notes/one/edit").await;
     let version = edit.version();
     for url in ["/notes", "/notes/one/follow-up", "/notes/one/edit"] {
-        let form = format!("text={long}&tags=kept&version={version}");
+        let form = format!("title=one&text={long}&tags=kept&version={version}");
         for answer in [
             site.post(url, &form).await,
             site.submit(url, &form, "/").await,
@@ -262,7 +266,9 @@ async fn a_text_that_cannot_be_saved_stays_in_the_form() {
             assert!(answer.body.contains("the limit is 500"), "{url}");
         }
     }
-    let answer = site.post("/notes", "text=fine&tags=2026&public=true").await;
+    let answer = site
+        .post("/notes", "title=new&text=fine&tags=2026&public=true")
+        .await;
     assert!(answer.body.contains("`2026` is not a valid tag"));
     assert!(
         answer
@@ -276,7 +282,9 @@ async fn follows_up_and_edits() {
     let site = Site::new(&THREAD);
     let form = site.load("/notes/one/follow-up", "/").await;
     assert!(form.body.contains("Add followup"));
-    let answer = site.submit("/notes/one/follow-up", "text=new", "/").await;
+    let answer = site
+        .submit("/notes/one/follow-up", "title=new&text=new", "/")
+        .await;
     assert!(answer.body.starts_with("<section"));
     assert!(answer.body.contains("indent-2 highlight"));
     assert_eq!(answer.header("hx-push-url"), None);
@@ -287,7 +295,7 @@ async fn follows_up_and_edits() {
     let answer = site
         .post(
             "/notes/one/edit",
-            &format!("text=changed&tags=x&version={version}"),
+            &format!("title=one&text=changed&tags=x&version={version}"),
         )
         .await;
     assert_eq!(answer.header("location"), Some("/notes/one"));
@@ -298,17 +306,108 @@ async fn follows_up_and_edits() {
 }
 
 #[tokio::test]
+async fn titles_are_shown_with_their_folder() {
+    let site = Site::new(&[
+        ("It's \"a\"/top note.md", "---\ndate: 2026-01-01\n---\ntext"),
+        (
+            "It's \"a\"/below.md",
+            "---\ndate: 2026-01-02\nparent: \"It's \\\"a\\\"/top note\"\n---\nmore",
+        ),
+        (
+            "2026-01-03T10-20-30-000000.md",
+            "---\ndate: 2026-01-03\n---\nuntitled",
+        ),
+    ]);
+    let folder = "<span class=\"folder\">It's &quot;a&quot;/</span>";
+    let page = site.get("/").await;
+    assert_eq!(page.body.matches("<h2").count(), 1);
+    assert!(page.body.contains(&format!("{folder}top note</h2>")));
+
+    let url = "/notes/It%27s%20%22a%22%2Ftop%20note";
+    assert!(page.body.contains(&format!("hx-get=\"{url}\"")));
+    let page = site.get(url).await;
+    assert!(page.body.contains("<title>top note</title>"));
+    // Once is enough for the whole thread.
+    assert_eq!(page.body.matches(folder).count(), 1);
+    assert!(page.body.contains("<h2 class=\"title\">below</h2>"));
+    let map = site.get(&format!("{url}/map")).await;
+    assert!(map.body.contains("<span>top note</span>"));
+    assert!(map.body.contains("id=\"box-It%27s%20%22a%22%2Fbelow\""));
+
+    let page = site.get("/?q=top").await;
+    assert!(page.body.contains("/<mark>top</mark> note</h2>"));
+}
+
+#[tokio::test]
+async fn titles_name_the_files() {
+    let site = Site::new(&[]);
+    let form = "title=Thoughts%2FTitles+in+Notes&text=first";
+    let answer = site.post("/notes", form).await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER);
+    assert!(
+        site.read("Thoughts/Titles in Notes.md")
+            .ends_with("first\n")
+    );
+    let url = "/notes/Thoughts%2FTitles%20in%20Notes";
+    let answer = site
+        .post(&format!("{url}/follow-up"), "title=More&text=second")
+        .await;
+    assert_eq!(answer.header("location"), Some("/notes/Thoughts%2FMore"));
+    assert!(site.exists("Thoughts/More.md"));
+
+    // The one of a top-level note has the folder, so that it can change.
+    let form = site.get("/notes/Thoughts%2FMore/edit").await;
+    assert!(form.body.contains("name=\"title\" value=\"More\""));
+    let form = site.get(&format!("{url}/edit")).await;
+    let title = "name=\"title\" value=\"Thoughts/Titles in Notes\"";
+    assert!(form.body.contains(title));
+    let input = format!("title=Ideas%2FTitles&text=first&version={}", form.version());
+    let answer = site.submit(&format!("{url}/edit"), &input, url).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(
+        answer.header("hx-replace-url"),
+        Some("/notes/Ideas%2FTitles")
+    );
+    assert!(site.exists("Ideas/Titles.md") && site.exists("Ideas/More.md"));
+}
+
+#[tokio::test]
+async fn a_title_that_cannot_be_used_stays_in_the_form() {
+    let site = Site::new(&THREAD);
+    let version = site.get("/notes/one/edit").await.version().to_owned();
+    for (title, value, reason) in [
+        ("two", "two", "There is already a note called `two`."),
+        ("what%3F", "what?", "The title can't have `?`"),
+        ("", "", "The note has no title."),
+    ] {
+        for url in ["/notes", "/notes/one/follow-up", "/notes/one/edit"] {
+            let form = format!("title={title}&text=kept&version={version}");
+            let answer = site.submit(url, &form, "/").await;
+            assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{url}");
+            assert!(answer.body.contains(reason), "{url} {title}");
+            assert!(answer.body.contains("kept</textarea>"), "{url}");
+            let title = answer.body.find("name=\"title\"").unwrap();
+            let field = &answer.body[title..];
+            let field = &field[..field.find('>').unwrap()];
+            assert!(field.contains(&format!("value=\"{value}\"")), "{field}");
+            assert!(field.contains("autofocus"), "{field}");
+        }
+    }
+    assert!(site.read("one.md").ends_with("first followup"));
+}
+
+#[tokio::test]
 async fn a_conflict_shows_both_texts() {
     let site = Site::new(&THREAD);
     let version = site.get("/notes/one/edit").await.version().to_owned();
     site.write("one.md", "---\ndate: 2026-01-02\nparent: top\n---\ntheirs");
-    let form = format!("text=mine&version={version}");
+    let form = format!("title=one&text=mine&version={version}");
     let answer = site.submit("/notes/one/edit", &form, "/").await;
     assert_eq!(answer.status, StatusCode::CONFLICT);
     assert!(answer.body.contains("<p>theirs</p>") && answer.body.contains("mine</textarea>"));
 
     // Now that they have seen it, they can still save theirs.
-    let form = format!("text=mine&version={}", answer.version());
+    let form = format!("title=one&text=mine&version={}", answer.version());
     assert_eq!(
         site.submit("/notes/one/edit", &form, "/").await.status,
         StatusCode::OK
@@ -322,7 +421,7 @@ async fn text_for_a_deleted_note_is_not_lost() {
         let site = Site::new(&THREAD);
         let version = site.get("/notes/two/edit").await.version().to_owned();
         fs::remove_file(site.folder.path().join("two.md")).unwrap();
-        let form = format!("text=mine&version={version}");
+        let form = format!("title=one&text=mine&version={version}");
         let answer = site
             .submit(&format!("/notes/two/{action}"), &form, "/notes/two")
             .await;
@@ -482,11 +581,15 @@ async fn everything_done_in_the_map_stays_in_it() {
     );
 
     let new = site
-        .submit("/notes/one/follow-up?view=map", "text=new+one", "/")
+        .submit(
+            "/notes/one/follow-up?view=map",
+            "title=new&text=new+one",
+            "/",
+        )
         .await;
     assert!(new.body.contains(map) && new.body.contains("<p>new one</p>"));
     let answer = site
-        .submit("/notes/one/follow-up?view=map", "text=", "/")
+        .submit("/notes/one/follow-up?view=map", "title=new&text=", "/")
         .await;
     assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(answer.body.contains(map));
@@ -566,7 +669,7 @@ async fn only_answers_to_this_machine_and_its_own_pages() {
     let site = Site::new(&THREAD);
     let status = async |request: axum::http::request::Builder| {
         let request = request.header("content-type", "application/x-www-form-urlencoded");
-        site.send(request.body(Body::from("text=hi")).unwrap())
+        site.send(request.body(Body::from("title=hi&text=hi")).unwrap())
             .await
             .status
     };

@@ -14,12 +14,14 @@ use yaml_serde::{Mapping, Value};
 
 use crate::ProblemKind;
 
-/// The name of a note's file, without `.md`. It never changes.
+/// The path of a note's file inside the notes folder, without `.md` and always
+/// with `/`, such as `Thoughts/Titles in Notes`.
+///
+/// This is also the note's title, so it changes if the title does.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NoteId(String);
 
-/// An ISO 8601 timestamp, but only with characters that every system allows in
-/// filenames.
+/// The names of notes from before they had titles.
 const ID_FORMAT: &str = "%Y-%m-%dT%H-%M-%S-%6f";
 
 impl NoteId {
@@ -27,14 +29,31 @@ impl NoteId {
         Self(id.into())
     }
 
-    pub(crate) fn from_date(date: NaiveDateTime) -> Self {
-        Self(date.format(ID_FORMAT).to_string())
+    pub(crate) fn in_folder(folder: Option<&str>, name: &str) -> Self {
+        Self(folder.map_or_else(|| name.to_owned(), |folder| format!("{folder}/{name}")))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
+    /// The folder that the note is in, unless it is the notes folder itself.
+    pub fn folder(&self) -> Option<&str> {
+        self.0.rsplit_once('/').map(|(folder, _)| folder)
+    }
+
+    /// What comes after the folder.
+    pub fn name(&self) -> &str {
+        self.0.rsplit_once('/').map_or(&self.0, |(_, name)| name)
+    }
+
+    /// The title, without the folder. Notes from before there were titles are
+    /// named after their date, and don't have one.
+    pub fn title(&self) -> Option<&str> {
+        date_from_id(self).is_none().then(|| self.name())
+    }
+
+    /// The path of the file inside the notes folder.
     pub fn file_name(&self) -> String {
         format!("{}.md", self.0)
     }
@@ -98,9 +117,16 @@ pub struct Note {
 }
 
 impl Note {
-    /// The first words of the text, in one line, for where the whole note
-    /// doesn't fit. Markdown stays as it was typed.
-    pub fn excerpt(&self) -> String {
+    /// What to call the note where all of it doesn't fit: its title or, if it
+    /// has none, its first words.
+    pub fn label(&self) -> String {
+        self.id
+            .title()
+            .map_or_else(|| self.excerpt(), str::to_owned)
+    }
+
+    /// The first words of the text, in one line. Markdown stays as it was typed.
+    fn excerpt(&self) -> String {
         const LENGTH: usize = 60;
         let line = self.text.split_whitespace().collect::<Vec<_>>().join(" ");
         let Some((end, _)) = line.grapheme_indices(true).nth(LENGTH) else {
@@ -200,17 +226,12 @@ impl ParsedNote {
     }
 }
 
-/// The ID of the note in a file, or `None` if the file isn't a note.
-pub(crate) fn id_from_file_name(name: &str) -> Option<NoteId> {
-    let id = name.strip_suffix(".md")?;
-    (!name.starts_with('.')).then(|| NoteId::new(id))
-}
-
-/// The date in an ID that Novelo made, such as `2026-12-25T14-30-22-481093`.
+/// The date in the name of a note from before there were titles, such as
+/// `2026-12-25T14-30-22-481093`.
 fn date_from_id(id: &NoteId) -> Option<NaiveDateTime> {
-    let date = NaiveDateTime::parse_from_str(id.as_str(), ID_FORMAT).ok()?;
+    let date = NaiveDateTime::parse_from_str(id.name(), ID_FORMAT).ok()?;
     // Parsing is lenient about zeros and spaces.
-    (NoteId::from_date(date) == *id).then_some(date)
+    (date.format(ID_FORMAT).to_string() == id.name()).then_some(date)
 }
 
 /// Splits a file into its properties, as YAML, and its text.
@@ -270,7 +291,7 @@ fn parse_date(value: &str) -> Option<NaiveDateTime> {
     })
 }
 
-/// The parent, from `[[ID]]`, `ID` or `ID.md`.
+/// The parent, from `[[ID]]`, `ID` or `ID.md`. The ID includes the folder.
 ///
 /// Any value that isn't empty gives a parent, even if it makes no sense. The
 /// parent then doesn't exist, which keeps the note private.
@@ -307,7 +328,7 @@ fn parent(value: &Value) -> Option<NoteId> {
 /// How to write a parent so that [`parent`] finds it again.
 fn parent_value(id: &NoteId) -> Value {
     let link = Value::from(format!("[[{id}]]"));
-    // A file added by hand can have a name that can't be in a link.
+    // Some names can't be in a link, such as those with `#`.
     if parent(&link).as_ref() == Some(id) {
         link
     } else {
@@ -435,7 +456,7 @@ fn write_properties(properties: &Mapping) -> Result<String, String> {
 }
 
 fn needs_escape(c: char) -> bool {
-    !c.is_alphanumeric() && !" -_.[]|#".contains(c)
+    !c.is_alphanumeric() && !" -_.[]|#/',;!()&+=%@".contains(c)
 }
 
 /// When a file was last modified, in local time.
@@ -460,7 +481,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn any_parent_can_be_written_and_read_back(id in "[a-c .|#'\"\\[\\]:\\\\\n\té-]{1,8}(\\.md)?") {
+        fn any_parent_can_be_written_and_read_back(id in "[a-c .|#'\"\\[\\]:/%&@\\\\\n\té-]{1,8}(\\.md)?") {
             let id = NoteId::new(id);
             let changes = Changes { parent: Some(Some(id.clone())), ..Changes::default() };
             let content = changes.apply("text").unwrap();
@@ -527,6 +548,19 @@ mod tests {
         // This one would end in the middle of "chars".
         let expected = "xxx".to_owned() + &"ten chars ".repeat(5) + "ten…";
         assert_eq!(excerpt(&("xxx".to_owned() + &words)), expected);
+    }
+
+    #[test]
+    fn notes_named_after_their_date_have_no_title() {
+        let untitled = NoteId::new("2026-12-25T14-30-22-481093");
+        assert_eq!(untitled.title(), None);
+        assert_eq!(NoteId::new("a/b").title(), Some("b"));
+        assert_eq!(NoteId::new("2026-12-25").title(), Some("2026-12-25"));
+
+        let mut note = parse("Some text").note;
+        assert_eq!(note.label(), "note");
+        note.id = untitled;
+        assert_eq!(note.label(), "Some text");
     }
 
     #[test]

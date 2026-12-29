@@ -1,11 +1,10 @@
 # Novelo
 
 Personal notes, written like a microblog. Each note is a short post, and you
-continue a thought by following up on it, so notes grow into threads instead of
-being filed in folders.
+continue a thought by following up on it, so notes grow into threads.
 
-Every note is a plain Markdown file in one folder, with its properties in the
-format Obsidian uses. There is no database.
+Every note is a plain Markdown file named after its title, with its properties
+in the format Obsidian uses. There is no database.
 
 **Status:** early development. It can be used on your own machine. There is no
 login yet, so it can't be opened from anywhere else.
@@ -28,7 +27,13 @@ Then open <http://127.0.0.1:8085>. Notes are kept in
 | `--notes-dir` | `NOVELO_NOTES_DIR` | `notes_dir = "/path/to/notes"` |
 | `--listen` | `NOVELO_LISTEN` | `listen = "127.0.0.1:8085"` |
 
-While writing a note, <kbd>Ctrl</kbd>+<kbd>Enter</kbd> saves it.
+The title of a note is also the name of its file, and what comes before a `/` is
+a folder: “Thoughts/Titles in Notes” is `Thoughts/Titles in Notes.md`. Followups
+are kept in the same folder as the note they follow. Changing a title renames the
+file, and changing its folder moves the followups too.
+
+While writing a note, <kbd>Enter</kbd> goes from the title to the text, and
+<kbd>Ctrl</kbd>+<kbd>Enter</kbd> saves the note.
 
 Notes can also be changed with any editor, but Novelo only reads them when it
 starts. Deleted notes go to `.trash/`, inside the folder with the notes.

@@ -1,9 +1,9 @@
 //! The HTML of every page.
 
+use std::ops::Range;
+
 use maud::{DOCTYPE, Html, html};
-use novelo_core::{
-    Library, MAX_LENGTH, Note, NoteId, Reader, SearchResult, Thread, ThreadEntry, ThreadSummary,
-};
+use novelo_core::{Library, MAX_LENGTH, Note, NoteId, Reader, Thread, ThreadEntry, ThreadSummary};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 
@@ -66,11 +66,20 @@ impl Selection {
 /// What is in a form for a note, which isn't always what is in the note.
 #[derive(Debug, Default)]
 pub struct NoteForm {
+    pub title: String,
     pub text: String,
     pub tags: String,
     pub public: bool,
+    /// Where to start writing.
+    pub focus: Option<Field>,
     /// Why it wasn't saved.
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Title,
+    Text,
 }
 
 /// What is open below a note, given its ID.
@@ -201,7 +210,8 @@ pub fn timeline(library: &Library, selection: &Selection, form: &NoteForm) -> Ht
                 hx-swap="innerHTML show:window:top" hx-disabled-elt="find button"
                 data-limit=(MAX_LENGTH) {
                 (error(form.error.as_deref()))
-                (fields(form, "New note", false))
+                (title_field(form, "Title, or Folder/Title", true))
+                (text_field(form, "New note"))
                 div.row {
                     (tags_field(form))
                     label { input type="checkbox" name="public" value="true" checked[form.public];
@@ -213,6 +223,8 @@ pub fn timeline(library: &Library, selection: &Selection, form: &NoteForm) -> Ht
             @if is_empty {
                 div.empty {
                     p { "There are no notes yet. Write the first one above." }
+                    p { "The title names the file. With a title such as “Thoughts/Titles in \
+                         Notes”, the note goes in a folder named “Thoughts”." }
                     p { "Notes are short, up to " (MAX_LENGTH) " characters. To continue a \
                          thought, add a followup to a note. A note can have as many as you want, \
                          and so can its followups, and together they make a thread." }
@@ -268,7 +280,7 @@ fn draw_card(library: &Library, thread: &ThreadSummary) -> Html {
     html! {
         section.thread.card hx-target="this" hx-swap="outerHTML" {
             article.note {
-                (note_text(library, thread.note, thread.public))
+                (note_text(library, thread.note, thread.public, true))
                 footer {
                     (details(thread.note))
                     @if thread.followups > 0 {
@@ -343,9 +355,9 @@ impl ThreadView<'_> {
                         foreignObject x=(place.x) y=(place.y) width=(BOX_WIDTH)
                             height=(BOX_HEIGHT) {
                             // With an ID, it keeps the focus after selecting it.
-                            a.box id={ "box-" (entry.note.id) } href=(url) hx-get=(url)
+                            a.box id={ "box-" (encode(entry.note.id.as_str())) } href=(url) hx-get=(url)
                                 aria-current=[(index == selected).then_some("true")] {
-                                span { (entry.note.excerpt()) }
+                                span { (entry.note.label()) }
                             }
                         }
                     }
@@ -371,9 +383,10 @@ impl ThreadView<'_> {
         html! {
             article.note.{ "indent-" (indent) }.highlight[is_highlighted] {
                 @if let Some(parent) = parent {
-                    p.parent { "Follows “" (parent.excerpt()) "”" }
+                    p.parent { "Follows “" (parent.label()) "”" }
                 }
-                (note_text(self.library, note, public == Some(true)))
+                // The others are in the same folder.
+                (note_text(self.library, note, public == Some(true), entry.depth == 0))
                 footer { (details(note)) (actions(note, public, is_map)) }
                 @match &self.open {
                     Open::FollowUp(open, form) if *open == id => { (self.follow_up(note, form)) }
@@ -407,7 +420,8 @@ impl ThreadView<'_> {
                 @if self.thread.public {
                     p { "This thread is public, and so will be the followup." }
                 }
-                (fields(form, "Followup", true))
+                (title_field(form, "Title", true))
+                (text_field(form, "Followup"))
                 div.row {
                     (tags_field(form))
                     output.counter {}
@@ -425,7 +439,9 @@ impl ThreadView<'_> {
                 data-limit=(MAX_LENGTH) {
                 (error(form.error.as_deref()))
                 (version(note))
-                (fields(form, "Text", true))
+                // Notes from before there were titles can stay without one.
+                (title_field(form, "Title", note.id.title().is_some()))
+                (text_field(form, "Text"))
                 div.row {
                     (tags_field(form))
                     output.counter {}
@@ -497,11 +513,19 @@ impl ThreadView<'_> {
     }
 }
 
-fn note_text(library: &Library, note: &Note, public: bool) -> Html {
+fn note_text(library: &Library, note: &Note, public: bool, with_folder: bool) -> Html {
     let file = note.id.file_name();
     let problems = library.problems(Reader::Owner).iter();
     html! {
         @if public { span.public { "public" } }
+        @if let Some(title) = note.id.title() {
+            h2.title {
+                @if let Some(folder) = note.id.folder().filter(|_| with_folder) {
+                    span.folder { (folder) "/" }
+                }
+                (title)
+            }
+        }
         @if note.read_only {
             pre { (note.text) }
         } @else {
@@ -561,10 +585,18 @@ fn version(note: &Note) -> Html {
     html! { input type="hidden" name="version" value=(note.version); }
 }
 
-fn fields(form: &NoteForm, label: &str, focus: bool) -> Html {
+fn title_field(form: &NoteForm, placeholder: &str, required: bool) -> Html {
+    html! {
+        input type="text" name="title" value=(form.title) required[required] aria-label="Title"
+            placeholder=(placeholder) autocomplete="off"
+            autofocus[form.focus == Some(Field::Title)];
+    }
+}
+
+fn text_field(form: &NoteForm, label: &str) -> Html {
     html! {
         textarea name="text" rows="4" required aria-label=(label) placeholder=(label)
-            autofocus[focus || form.error.is_some()] data-unsaved[form.error.is_some()] {
+            autofocus[form.focus == Some(Field::Text)] data-unsaved[form.error.is_some()] {
             (form.text)
         }
     }
@@ -597,8 +629,11 @@ fn search_results(library: &Library, selection: &Selection, query: &str) -> Html
             }
             @for result in &results {
                 article.note.result {
+                    @if result.note.id.title().is_some() {
+                        h2.title { (marked(result.note.id.as_str(), &result.title_matches)) }
+                    }
                     // As typed, since that is where the matches are.
-                    p.typed { (marked(result)) }
+                    p.typed { (marked(&result.note.text, &result.matches)) }
                     footer { (details(result.note)) }
                 }
             }
@@ -606,11 +641,10 @@ fn search_results(library: &Library, selection: &Selection, query: &str) -> Html
     }
 }
 
-fn marked(result: &SearchResult) -> Html {
-    let text = &result.note.text;
+fn marked(text: &str, matches: &[Range<usize>]) -> Html {
     let mut from = 0;
     html! {
-        @for found in &result.matches {
+        @for found in matches {
             (text[std::mem::replace(&mut from, found.end)..found.start])
             mark { (text[found.clone()]) }
         }

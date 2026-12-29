@@ -3,13 +3,13 @@ use std::{
     fs::{self, DirEntry},
     io,
     num::NonZero,
-    path::Path,
+    path::{Path, PathBuf},
     thread,
 };
 
 use crate::{
     Note, NoteId, OpenError, Problem, ProblemKind, SearchResult,
-    note::{ParsedNote, id_from_file_name, modified},
+    note::{ParsedNote, modified},
     search::Query,
     store::Folder,
 };
@@ -89,9 +89,10 @@ pub struct ThreadEntry<'a> {
 impl Library {
     /// Opens a folder, which has to exist, and reads every note in it.
     ///
-    /// Subfolders, hidden files and files that don't end in `.md` are ignored.
+    /// This includes the folders inside it. Hidden files and folders, links to
+    /// folders, and files that don't end in `.md` are ignored.
     /// A file with something wrong never makes this fail; see
-    /// [`problems`](Self::problems). A deletion that was interrupted is
+    /// [`problems`](Self::problems). A change that was interrupted is
     /// finished first.
     ///
     /// Only one library can be open for each folder.
@@ -105,21 +106,18 @@ impl Library {
         };
 
         let path = library.folder.path();
-        let entries: Vec<DirEntry> =
-            fs::read_dir(path)
-                .and_then(Iterator::collect)
-                .map_err(|source| OpenError::Unusable {
-                    path: path.to_owned(),
-                    source,
-                })?;
-        let mut notes = Vec::with_capacity(entries.len());
-        for (entry, note) in entries.iter().zip(read_all(&entries)) {
+        let (files, unreadable) = find_files(path).map_err(|source| OpenError::Unusable {
+            path: path.to_owned(),
+            source,
+        })?;
+        library.unreadable = unreadable;
+        let mut notes = Vec::with_capacity(files.len());
+        for (file, note) in files.iter().zip(read_all(&files)) {
             match note {
                 Ok(note) => notes.extend(note),
-                Err(source) => library.unreadable.push(Problem {
-                    file: entry.file_name().to_string_lossy().into_owned(),
-                    kind: ProblemKind::Unreadable(source.to_string()),
-                }),
+                Err(source) => library
+                    .unreadable
+                    .push(unreadable_file(&file.path, &source)),
             }
         }
         library.connect(notes);
@@ -240,15 +238,20 @@ impl Library {
         tags.into_values().collect()
     }
 
-    /// The notes that have every word of the query in their text, with the
-    /// newest first. Case and accents don't matter.
+    /// The notes that have every word of the query in their title or text, with
+    /// the newest first. Case and accents don't matter.
     pub fn search(&self, reader: Reader, query: &str) -> Vec<SearchResult<'_>> {
         let query = Query::new(query);
         let notes = self.visible(reader).rev();
         notes
             .filter_map(|note| {
-                let matches = query.find(&note.text)?;
-                Some(SearchResult { note, matches })
+                let title = note.id.title().map_or("", |_| note.id.as_str());
+                let [title_matches, matches] = query.find([title, &note.text])?;
+                Some(SearchResult {
+                    note,
+                    title_matches,
+                    matches,
+                })
             })
             .collect()
     }
@@ -343,17 +346,71 @@ impl Library {
     }
 }
 
+/// A file that can be a note.
+struct NoteFile {
+    /// Inside the notes folder, with `/` and including `.md`.
+    path: String,
+    entry: DirEntry,
+}
+
+fn unreadable_file(path: &str, error: &io::Error) -> Problem {
+    Problem {
+        file: path.to_owned(),
+        kind: ProblemKind::Unreadable(error.to_string()),
+    }
+}
+
+/// Every file that can be a note, in the notes folder and those inside it, and
+/// what couldn't be read. It only fails for the notes folder itself.
+fn find_files(root: &Path) -> io::Result<(Vec<NoteFile>, Vec<Problem>)> {
+    let mut files = Vec::new();
+    let mut problems = Vec::new();
+    let mut folders: Vec<(PathBuf, String)> = vec![(root.to_owned(), String::new())];
+    while let Some((folder, prefix)) = folders.pop() {
+        let entries = fs::read_dir(&folder).and_then(Iterator::collect::<io::Result<Vec<_>>>);
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(error) if prefix.is_empty() => return Err(error),
+            Err(error) => {
+                problems.push(unreadable_file(prefix.trim_end_matches('/'), &error));
+                continue;
+            }
+        };
+        for entry in entries {
+            let name = entry.file_name();
+            let path = format!("{prefix}{}", name.to_string_lossy());
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            // Not for links, which could go around in circles.
+            let is_folder = entry.file_type().is_ok_and(|file_type| file_type.is_dir());
+            if !is_folder && !path.ends_with(".md") {
+                continue;
+            }
+            if name.to_str().is_none() {
+                let error = io::Error::other("the filename is not valid Unicode");
+                problems.push(unreadable_file(&path, &error));
+            } else if is_folder {
+                folders.push((entry.path(), path + "/"));
+            } else {
+                files.push(NoteFile { path, entry });
+            }
+        }
+    }
+    Ok((files, problems))
+}
+
 /// Reads every file, in the order given.
 ///
 /// Most of the time to load a folder goes to waiting for the disk, one small
 /// file after another, so this uses several threads.
-fn read_all(entries: &[DirEntry]) -> Vec<io::Result<Option<ParsedNote>>> {
+fn read_all(files: &[NoteFile]) -> Vec<io::Result<Option<ParsedNote>>> {
     let threads = thread::available_parallelism().map_or(1, NonZero::get);
-    let share = entries.len().div_ceil(threads).max(1);
+    let share = files.len().div_ceil(threads).max(1);
     thread::scope(|scope| {
-        let readers: Vec<_> = entries
+        let readers: Vec<_> = files
             .chunks(share)
-            .map(|entries| scope.spawn(|| entries.iter().map(read).collect::<Vec<_>>()))
+            .map(|files| scope.spawn(|| files.iter().map(read).collect::<Vec<_>>()))
             .collect();
         readers
             .into_iter()
@@ -363,14 +420,8 @@ fn read_all(entries: &[DirEntry]) -> Vec<io::Result<Option<ParsedNote>>> {
 }
 
 /// Reads a note, or `None` if the file isn't one.
-fn read(entry: &DirEntry) -> io::Result<Option<ParsedNote>> {
-    let name = entry.file_name();
-    let Some(id) = id_from_file_name(&name.to_string_lossy()) else {
-        return Ok(None);
-    };
-    if name.to_str().is_none() {
-        return Err(io::Error::other("the filename is not valid Unicode"));
-    }
+fn read(NoteFile { path, entry }: &NoteFile) -> io::Result<Option<ParsedNote>> {
+    let id = NoteId::new(path.strip_suffix(".md").unwrap_or(path));
     let path = entry.path();
     let mut file_type = entry.file_type()?;
     if file_type.is_symlink() {

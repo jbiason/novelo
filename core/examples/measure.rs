@@ -42,17 +42,28 @@ fn measure(folder: &Path) -> Result<(), Box<dyn Error>> {
 
 fn measure_changes(folder: &Path) -> Result<(), Box<dyn Error>> {
     let mut library = Library::open(folder)?;
-    let draft = Draft {
-        text: "A new note".to_owned(),
-        ..Draft::default()
-    };
     for run in 1..=5 {
+        let draft = Draft {
+            title: format!("New/Note {run}"),
+            text: "A new note".to_owned(),
+            ..Draft::default()
+        };
         let start = Instant::now();
         let id = library.create(&draft, false)?;
         println!("create {run}: {:.1?}", start.elapsed());
 
         let note = library.note(Reader::Owner, id.as_str());
         let version = note.ok_or("the new note isn't there")?.version;
+        let draft = Draft {
+            title: format!("Moved/Note {run}"),
+            ..draft
+        };
+        let start = Instant::now();
+        let id = library.edit(id.as_str(), version, &draft)?;
+        println!("rename {run}: {:.1?}", start.elapsed());
+
+        let note = library.note(Reader::Owner, id.as_str());
+        let version = note.ok_or("the renamed note isn't there")?.version;
         let start = Instant::now();
         library.delete_branch(id.as_str(), version)?;
         println!("delete {run}: {:.1?}", start.elapsed());

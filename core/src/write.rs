@@ -1,19 +1,26 @@
 //! Changing notes.
 
-use std::io;
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+};
 
-use chrono::{Duration, Local, NaiveDateTime};
+use chrono::{Duration, Local, NaiveDateTime, Timelike};
 
 use crate::{
-    Library, MAX_LENGTH, NoteId, ProblemKind, Version,
+    Library, MAX_LENGTH, NoteId, ProblemKind, Reader, TitleError, Version,
     note::{Changes, ParsedNote, is_valid_tag},
     store::{Journal, Step},
     text_length,
+    title::{self, followup_id, top_level_id},
 };
 
 /// What the user wrote.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Draft {
+    /// This names the file. For a top-level note, what comes before each `/` is
+    /// a folder. A followup is always in the folder of its parent.
+    pub title: String,
     pub text: String,
     /// With or without the `#`.
     pub tags: Vec<String>,
@@ -35,6 +42,10 @@ pub enum WriteError {
     /// See [`Library::problems`].
     #[error("the note has a problem that keeps it private")]
     CannotBePublic,
+    #[error(transparent)]
+    InvalidTitle(#[from] TitleError),
+    #[error("there is already a note called `{0}`")]
+    TitleTaken(NoteId),
     #[error("the note is empty")]
     Empty,
     #[error("the note has {0} characters, and the limit is {MAX_LENGTH}")]
@@ -43,9 +54,9 @@ pub enum WriteError {
     InvalidTag(String),
     #[error("can't write the note: {0}")]
     Io(#[from] io::Error),
-    /// A deletion started and couldn't be finished. That is tried again before
-    /// the next change and the next time that the folder is opened.
-    #[error("can't finish deleting: {0}")]
+    /// A change to several files started and couldn't be finished. That is tried
+    /// again before the next change and the next time that the folder is opened.
+    #[error("can't finish the change: {0}")]
     Unfinished(io::Error),
 }
 
@@ -54,6 +65,7 @@ type Result<T, E = WriteError> = std::result::Result<T, E>;
 impl Library {
     /// Writes a new top-level note.
     pub fn create(&mut self, draft: &Draft, public: bool) -> Result<NoteId> {
+        self.finish_interrupted()?;
         self.create_at(Local::now().naive_local(), draft, None, public)
     }
 
@@ -68,14 +80,38 @@ impl Library {
         self.create_at(Local::now().naive_local(), draft, Some(parent), false)
     }
 
-    /// Changes the text and tags of a note.
+    /// A note as the user would write it, to change it with
+    /// [`edit`](Self::edit). The title is empty if the note doesn't have one.
     ///
-    /// The limit on the length only matters if the text changes. A longer note
-    /// written by hand can still get other tags.
-    pub fn edit(&mut self, id: &str, version: Version, draft: &Draft) -> Result<()> {
+    /// For a visitor, a private note is the same as one that doesn't exist.
+    pub fn draft(&self, reader: Reader, id: &str) -> Option<Draft> {
+        let note = self.note(reader, id)?;
+        let is_top_level = self.notes[*self.by_id.get(id)?].parent.is_none();
+        let title = match note.id.title() {
+            Some(_) if is_top_level => note.id.as_str(),
+            title => title.unwrap_or_default(),
+        };
+        Some(Draft {
+            title: title.to_owned(),
+            text: note.text.clone(),
+            tags: note.tags.clone(),
+        })
+    }
+
+    /// Changes the title, text and tags of a note, and returns its ID, which is
+    /// another one if the title changes.
+    ///
+    /// If that moves the note to another folder, the followups next to it go
+    /// along, and so do theirs.
+    ///
+    /// The limits on the title and the length only matter if they change. A
+    /// longer note written by hand can still get other tags, and one from before
+    /// there were titles can stay without one.
+    pub fn edit(&mut self, id: &str, version: Version, draft: &Draft) -> Result<NoteId> {
         self.finish_interrupted()?;
         let (old, content) = self.current(id, version)?;
 
+        let renamed = self.renamed(id, &draft.title)?;
         let text = normalize(&draft.text);
         let text = (text != normalize(&old.note.text)).then_some(text);
         if let Some(text) = &text {
@@ -89,15 +125,42 @@ impl Library {
             ProblemKind::InvalidTag(tag) => Some(tag.clone()),
             _ => None,
         }));
-        self.rewrite(
-            &old,
-            &content,
-            &Changes {
-                text,
-                tags: (!same_tags).then_some(tags),
-                ..Changes::default()
-            },
-        )
+        let changes = Changes {
+            text,
+            tags: (!same_tags).then_some(tags),
+            ..Changes::default()
+        };
+
+        let Some(new) = renamed else {
+            self.rewrite(&old, &content, &changes)?;
+            return Ok(old.note.id);
+        };
+        // Everything that can be refused is checked before changing anything.
+        let journal = self.plan_rename(id, &new)?;
+        self.check_unchanged(id, version, &journal)?;
+        self.check_free(&journal)?;
+        for id in journal.new_ids() {
+            self.folder.create_folders(&id)?;
+        }
+        // The text goes first: if the rest fails, it is already saved.
+        self.rewrite(&old, &content, &changes)?;
+        self.folder.record(&journal)?;
+        self.finish_interrupted()?;
+        Ok(new)
+    }
+
+    /// The new ID of a note, if this title changes it.
+    fn renamed(&self, id: &str, title: &str) -> Result<Option<NoteId>> {
+        let old = self.draft(Reader::Owner, id).ok_or(WriteError::NotFound)?;
+        if title::normalize(title) == title::normalize(&old.title) {
+            return Ok(None);
+        }
+        let node = &self.notes[*self.by_id.get(id).ok_or(WriteError::NotFound)?];
+        let new = match node.parent {
+            Some(parent) => followup_id(&self.notes[parent].parsed.note.id, title)?,
+            None => top_level_id(title)?,
+        };
+        Ok((new.as_str() != id).then_some(new))
     }
 
     /// Makes a whole thread public or private, given its top-level note.
@@ -175,6 +238,63 @@ impl Library {
         })
     }
 
+    pub(crate) fn plan_rename(&self, id: &str, new: &NoteId) -> Result<Journal> {
+        let index = *self.by_id.get(id).ok_or(WriteError::NotFound)?;
+        let id_of = |index: usize| &self.notes[index].parsed.note.id;
+
+        // In reading order, so a parent is always before its followups.
+        let mut moves = vec![(id_of(index), new.clone())];
+        let mut new_ids = HashMap::from([(id_of(index), new.clone())]);
+        for (followup, _) in self.branch(index).into_iter().skip(1) {
+            let parent = self.notes[followup].parent.map(id_of);
+            let Some((parent, to)) = parent.and_then(|id| Some((id, new_ids.get(id)?))) else {
+                continue;
+            };
+            let id = id_of(followup);
+            // One that was put somewhere else by hand stays there.
+            if id.folder() == parent.folder() && to.folder() != parent.folder() {
+                let to = NoteId::in_folder(to.folder(), id.name());
+                moves.push((id, to.clone()));
+                new_ids.insert(id, to);
+            }
+        }
+
+        // All that name one of them as their parent, even those that aren't
+        // shown below it because of a loop. This goes first, as it uses the IDs
+        // from before. The note itself is the last to move, so while it is where
+        // it was, there is something left to do.
+        let reattach = self.notes.iter().filter_map(|node| {
+            let from = node.parsed.parent.as_ref()?;
+            Some(Step::Reattach {
+                note: node.parsed.note.id.to_string(),
+                from: from.to_string(),
+                to: Some(new_ids.get(from)?.to_string()),
+                public: false,
+            })
+        });
+        let moves = moves.iter().rev().map(|(id, to)| Step::Move {
+            note: id.to_string(),
+            to: to.to_string(),
+        });
+        Ok(Journal {
+            steps: reattach.chain(moves).collect(),
+        })
+    }
+
+    /// Checks that no note would take the place of another file.
+    fn check_free(&mut self, journal: &Journal) -> Result<()> {
+        let mut new_ids = HashSet::new();
+        for id in journal.new_ids() {
+            if self.folder.is_taken(&id) || new_ids.contains(&id) {
+                // It may be new here too.
+                self.refresh([id.clone()]);
+                return Err(WriteError::TitleTaken(id));
+            }
+            new_ids.insert(id);
+        }
+        Ok(())
+    }
+
     fn trash_steps(&self, ids: &[NoteId]) -> impl Iterator<Item = Step> {
         let names = self.folder.trash_names(ids).into_iter();
         ids.iter().zip(names).map(|(id, to)| Step::Trash {
@@ -184,7 +304,14 @@ impl Library {
     }
 
     fn delete(&mut self, id: &str, version: Version, journal: &Journal) -> Result<()> {
-        // Neither the note nor the others can be different from what was shown.
+        self.check_unchanged(id, version, journal)?;
+        self.folder.record(journal)?;
+        self.finish_interrupted()
+    }
+
+    /// Checks that neither a note nor the others that a change affects are
+    /// different from what was shown.
+    fn check_unchanged(&mut self, id: &str, version: Version, journal: &Journal) -> Result<()> {
         let mut changed = Vec::new();
         for note in journal.notes() {
             let expected = match note.as_str() == id {
@@ -200,39 +327,49 @@ impl Library {
             self.refresh(changed);
             return Err(WriteError::Changed);
         }
-
-        self.folder.record(journal)?;
-        self.finish_interrupted()
+        Ok(())
     }
 
     pub(crate) fn create_at(
         &mut self,
-        mut date: NaiveDateTime,
+        date: NaiveDateTime,
         draft: &Draft,
         parent: Option<NoteId>,
         public: bool,
     ) -> Result<NoteId> {
+        let id = match &parent {
+            Some(parent) => followup_id(parent, &draft.title)?,
+            None => top_level_id(&draft.title)?,
+        };
         let text = normalize(&draft.text);
         check_text(&text)?;
         let tags = check_tags(&draft.tags)?;
-        let mut changes = Changes {
-            date: None,
+        let changes = Changes {
+            date: Some(self.free_date(date)),
             parent: parent.map(Some),
             tags: (!tags.is_empty()).then_some(tags),
             public: public.then_some(true),
             text: Some(text),
         };
-        loop {
-            let id = NoteId::from_date(date);
-            changes.date = Some(date);
-            let content = changes.apply("").map_err(io::Error::other)?;
-            if self.folder.create(&id, &content)? {
-                let parsed = self.folder.parse(&id, content.as_bytes());
-                self.update(vec![(id.clone(), Some(parsed))]);
-                return Ok(id);
-            }
-            date += Duration::microseconds(1);
+        let content = changes.apply("").map_err(io::Error::other)?;
+        if !self.folder.create(&id, &content)? {
+            // It may be new here too.
+            self.refresh([id.clone()]);
+            return Err(WriteError::TitleTaken(id));
         }
+        let parsed = self.folder.parse(&id, content.as_bytes());
+        self.update(vec![(id.clone(), Some(parsed))]);
+        Ok(id)
+    }
+
+    /// The date for a new note. Files only have whole seconds, so a note made in
+    /// the same second as another gets the next one, to stay after it.
+    fn free_date(&self, date: NaiveDateTime) -> NaiveDateTime {
+        let mut date = date.with_nanosecond(0).unwrap_or(date);
+        while self.notes.iter().any(|node| node.parsed.note.date == date) {
+            date += Duration::seconds(1);
+        }
+        date
     }
 
     /// A note as the user saw it, and the content of its file.
@@ -267,12 +404,14 @@ impl Library {
         match self.folder.finish_interrupted() {
             Ok(None) => Ok(()),
             Ok(Some(journal)) => {
-                self.refresh(journal.notes());
+                self.refresh(journal.notes().chain(journal.new_ids()));
                 Ok(())
             }
             Err(error) => {
                 // Some steps may have been taken.
-                self.refresh(self.ids());
+                let journal = self.folder.recorded().ok().flatten();
+                let new_ids = journal.iter().flat_map(Journal::new_ids);
+                self.refresh(self.ids().into_iter().chain(new_ids));
                 Err(WriteError::Unfinished(error))
             }
         }
@@ -286,6 +425,7 @@ impl Library {
             let parsed = content.map(|content| self.folder.parse(&id, &content));
             Some((id, parsed))
         };
+        let ids: HashSet<NoteId> = ids.into_iter().collect();
         let changes = ids.into_iter().filter_map(read).collect();
         self.update(changes);
     }
@@ -337,7 +477,7 @@ mod tests {
     use super::*;
     use crate::Reader;
 
-    const FILES: [(&str, &str); 6] = [
+    const FILES: [(&str, &str); 9] = [
         ("top.md", "---\ndate: 2026-01-01\npublic: true\n---\ntop\n"),
         ("note.md", "---\ndate: 2026-01-02\nparent: top\n---\nnote\n"),
         (
@@ -347,10 +487,17 @@ mod tests {
         ("b.md", "---\ndate: 2026-01-04\nparent: note\n---\nb\n"),
         ("below.md", "---\ndate: 2026-01-05\nparent: a\n---\nbelow\n"),
         ("unrelated.md", "---\ndate: 2026-01-06\n---\nunrelated\n"),
+        ("in/top.md", "---\ndate: 2026-01-07\n---\ntop\n"),
+        ("in/a.md", "---\ndate: 2026-01-08\nparent: in/top\n---\na\n"),
+        (
+            "in/below.md",
+            "---\ndate: 2026-01-09\nparent: in/a\n---\nbelow\n",
+        ),
     ];
 
     fn folder() -> tempfile::TempDir {
         let folder = tempfile::tempdir().unwrap();
+        fs::create_dir(folder.path().join("in")).unwrap();
         for (name, content) in FILES {
             fs::write(folder.path().join(name), content).unwrap();
         }
@@ -360,11 +507,14 @@ mod tests {
     /// Every file in the folder and in the trash.
     fn files(folder: &Path) -> BTreeMap<String, String> {
         let mut files = BTreeMap::new();
-        for (place, folder) in [("", folder.to_owned()), ("trash/", folder.join(".trash"))] {
-            for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let mut places = vec![String::new()];
+        while let Some(place) = places.pop() {
+            for entry in fs::read_dir(folder.join(&place)).unwrap().flatten() {
+                let name = format!("{place}{}", entry.file_name().display());
                 if entry.path().is_file() {
-                    let name = format!("{place}{}", entry.file_name().display());
                     files.insert(name, fs::read_to_string(entry.path()).unwrap());
+                } else if name != ".novelo" {
+                    places.push(name + "/");
                 }
             }
         }
@@ -377,18 +527,36 @@ mod tests {
     }
 
     #[test]
-    fn an_interrupted_deletion_is_finished_when_opening_the_folder() {
+    fn an_interrupted_change_is_finished_when_opening_the_folder() {
         type Plan = fn(&Library, &str) -> Result<Journal>;
         type Delete = fn(&mut Library, &str, Version) -> Result<()>;
-        let operations: [(Plan, Delete); 2] = [
-            (Library::plan_delete_branch, Library::delete_branch),
+        // Renames move to a folder that doesn't exist yet, so everything next to
+        // the note goes along.
+        const NEW: &str = "new/folder/title";
+        let rename: Delete = |library, id, version| {
+            let mut draft = library.draft(Reader::Owner, id).unwrap();
+            draft.title = NEW.to_owned();
+            library.edit(id, version, &draft).map(drop)
+        };
+        let operations: [(Plan, Delete, &[&str]); 3] = [
+            (
+                Library::plan_delete_branch,
+                Library::delete_branch,
+                &["top", "note", "a", "in/a"],
+            ),
             (
                 Library::plan_delete_and_reattach,
                 Library::delete_and_reattach,
+                &["top", "note", "a", "in/a"],
+            ),
+            (
+                |library, id| library.plan_rename(id, &NoteId::new(NEW)),
+                rename,
+                &["top", "in/top"],
             ),
         ];
-        for (plan, delete) in operations {
-            for id in ["top", "note", "a"] {
+        for (plan, delete, ids) in operations {
+            for &id in ids {
                 let expected = folder();
                 let mut library = Library::open(expected.path()).unwrap();
                 let version = library.note(Reader::Owner, id).unwrap().version;
@@ -456,6 +624,7 @@ mod tests {
         assert_eq!(outline, expected);
 
         let draft = Draft {
+            title: "new".to_owned(),
             text: "new".to_owned(),
             ..Draft::default()
         };
@@ -470,24 +639,70 @@ mod tests {
     }
 
     #[test]
-    fn notes_written_at_the_same_time_get_different_names() {
+    fn finishing_a_rename_never_replaces_a_file() {
+        let folder = folder();
+        let library = Library::open(folder.path()).unwrap();
+        let journal = library.plan_rename("in/top", &NoteId::new("other/top"));
+        library.folder.interrupt(&journal.unwrap(), 0);
+        drop(library);
+        fs::create_dir(folder.path().join("other")).unwrap();
+        fs::write(folder.path().join("other/a.md"), "mine").unwrap();
+
+        let library = Library::open(folder.path()).unwrap();
+        assert_eq!(library.note(Reader::Owner, "other/a").unwrap().text, "mine");
+        assert_eq!(library.note(Reader::Owner, "in/a").unwrap().text, "a");
+        assert!(library.note(Reader::Owner, "other/top").is_some());
+        assert!(is_idle(folder.path()));
+    }
+
+    #[test]
+    fn a_rename_that_stops_halfway_loses_nothing() {
+        let folder = folder();
+        let mut library = Library::open(folder.path()).unwrap();
+        let journal = library.plan_rename("in/top", &NoteId::new("other/top"));
+        // The deepest one moves, and then something is in the way.
+        let journal = journal.unwrap();
+        let steps = journal.steps.len();
+        library.folder.interrupt(&journal, steps - 2);
+        fs::rename(folder.path().join("other"), folder.path().join("away")).unwrap();
+        fs::write(folder.path().join("other"), "").unwrap();
+        let draft = Draft {
+            title: "new".to_owned(),
+            text: "new".to_owned(),
+            ..Draft::default()
+        };
+        let result = library.create(&draft, false);
+        assert!(matches!(result, Err(WriteError::Unfinished(_))));
+
+        fs::remove_file(folder.path().join("other")).unwrap();
+        fs::rename(folder.path().join("away"), folder.path().join("other")).unwrap();
+        library.create(&draft, false).unwrap();
+        for id in ["other/top", "other/a", "other/below", "new"] {
+            assert!(library.note(Reader::Owner, id).is_some(), "{id}");
+        }
+        assert!(library.problems(Reader::Owner).is_empty());
+        assert!(is_idle(folder.path()));
+    }
+
+    #[test]
+    fn notes_written_at_the_same_time_stay_in_order() {
         let folder = tempfile::tempdir().unwrap();
         let mut library = Library::open(folder.path()).unwrap();
         let now = "2026-12-31T23:59:59.999999".parse().unwrap();
-        // Not in the library, but still not to be overwritten.
-        let taken = folder.path().join("2026-12-31T23-59-59-999999.md");
-        fs::write(&taken, "mine").unwrap();
-        for expected in ["2027-01-01T00-00-00-000000", "2027-01-01T00-00-00-000001"] {
+        for (title, expected) in [
+            ("c", "2026-12-31T23:59:59"),
+            ("b", "2027-01-01T00:00:00"),
+            ("a", "2027-01-01T00:00:01"),
+        ] {
             let draft = Draft {
+                title: title.to_owned(),
                 text: "text".to_owned(),
                 ..Draft::default()
             };
             let id = library.create_at(now, &draft, None, false).unwrap();
-            assert_eq!(id.as_str(), expected);
-            let date = library.note(Reader::Owner, expected).unwrap().date;
-            assert_eq!(date, "2027-01-01T00:00:00".parse().unwrap());
+            let date = library.note(Reader::Owner, id.as_str()).unwrap().date;
+            assert_eq!(date, expected.parse().unwrap());
         }
-        assert_eq!(fs::read_to_string(taken).unwrap(), "mine");
     }
 
     #[test]
@@ -495,6 +710,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let mut library = Library::open(folder.path()).unwrap();
         let first = Draft {
+            title: " Bikes / Looking for one ".to_owned(),
             text: "\r\nLooking for a motorbike\r\n\r\nfor long trips.  \r\n".to_owned(),
             tags: vec![
                 "#motorbike".to_owned(),
@@ -505,6 +721,7 @@ mod tests {
         let date = "2026-12-25T14:30:22.481093".parse().unwrap();
         let id = library.create_at(date, &first, None, true).unwrap();
         let second = Draft {
+            title: "Test ride".to_owned(),
             text: "Test ride done.".to_owned(),
             ..Draft::default()
         };
@@ -513,13 +730,13 @@ mod tests {
 
         let expected = [
             (
-                "2026-12-25T14-30-22-481093.md",
+                "Bikes/Looking for one.md",
                 "---\ndate: 2026-12-25T14:30:22\ntags:\n  - motorbike\n  - trips\npublic: true\n---\n\
                  Looking for a motorbike\n\nfor long trips.\n",
             ),
             (
-                "2026-12-26T09-12-05-730218.md",
-                "---\ndate: 2026-12-26T09:12:05\nparent: \"[[2026-12-25T14-30-22-481093]]\"\n---\n\
+                "Bikes/Test ride.md",
+                "---\ndate: 2026-12-26T09:12:05\nparent: \"[[Bikes/Looking for one]]\"\n---\n\
                  Test ride done.\n",
             ),
         ];

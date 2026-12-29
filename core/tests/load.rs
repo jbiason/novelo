@@ -9,7 +9,9 @@ use tempfile::TempDir;
 fn folder(files: &[(&str, &str)]) -> TempDir {
     let folder = tempfile::tempdir().unwrap();
     for (name, content) in files {
-        fs::write(folder.path().join(name), content).unwrap();
+        let path = folder.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
     }
     folder
 }
@@ -48,7 +50,7 @@ fn is_top_level_and_private(library: &Library, id: &str) -> bool {
     timeline(library, Reader::Owner).contains(&id) && library.note(Reader::Visitor, id).is_none()
 }
 
-/// The two files in the PRD's description of the format.
+/// Two files from before there were titles.
 const EXAMPLE: [(&str, &str); 2] = [
     (
         "2026-12-25T14-30-22-481093.md",
@@ -63,7 +65,7 @@ const EXAMPLE: [(&str, &str); 2] = [
 ];
 
 #[test]
-fn reads_the_documented_example() {
+fn reads_notes_without_titles() {
     let library = load(&EXAMPLE);
     assert_eq!(problems(&library), []);
 
@@ -81,6 +83,7 @@ fn reads_the_documented_example() {
             panic!("{thread:?}");
         };
         assert_eq!(first.note.id.as_str(), "2026-12-25T14-30-22-481093");
+        assert_eq!(first.note.id.title(), None);
         assert_eq!(first.note.date, date("2026-12-25T14:30:22"));
         assert_eq!(first.note.tags, ["motorbike"]);
         assert_eq!(
@@ -112,14 +115,38 @@ fn ignores_everything_that_is_not_a_note() {
         (".hidden.md", "no"),
         ("notes.txt", "no"),
         ("no-extension", "no"),
+        (".obsidian/inside.md", "no"),
+        (".trash/inside.md", "no"),
+        ("folder/.hidden/inside.md", "no"),
+        ("folder/notes.txt", "no"),
     ]);
-    for directory in [".obsidian", ".trash", "subfolder", "folder.md"] {
-        fs::create_dir(folder.path().join(directory)).unwrap();
-        fs::write(folder.path().join(directory).join("inside.md"), "no").unwrap();
-    }
+    fs::create_dir(folder.path().join("folder.md")).unwrap();
     let library = Library::open(folder.path()).unwrap();
     assert_eq!(timeline(&library, Reader::Owner), ["note"]);
     assert_eq!(problems(&library), []);
+}
+
+#[test]
+fn reads_the_folders_inside() {
+    let library = load(&[
+        ("a.md", "---\ndate: 2026-01-01\n---\n"),
+        ("Bikes/a.md", "---\ndate: 2026-01-02\n---\n"),
+        (
+            "Bikes/Test/b.md",
+            "---\ndate: 2026-01-03\nparent: \"[[Bikes/a]]\"\n---\n",
+        ),
+        ("folder.md/c.md", "undated"),
+    ]);
+    let expected = [("Bikes/a", 0), ("Bikes/Test/b", 1)];
+    let expected = expected.map(|(id, depth)| (id.to_owned(), depth));
+    assert_eq!(outline(&library, "Bikes/Test/b"), expected);
+    let note = library.note(Reader::Owner, "Bikes/Test/b").unwrap();
+    assert_eq!(note.id.folder(), Some("Bikes/Test"));
+    assert_eq!(note.id.title(), Some("b"));
+    assert_eq!(
+        problems(&library),
+        [("folder.md/c.md", &ProblemKind::MissingDate)]
+    );
 }
 
 #[test]

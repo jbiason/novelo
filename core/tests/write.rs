@@ -2,7 +2,9 @@
 
 use std::{fs, path::Path};
 
-use novelo_core::{Draft, Library, MAX_LENGTH, NoteId, OpenError, Reader, Version, WriteError};
+use novelo_core::{
+    Draft, Library, MAX_LENGTH, NoteId, OpenError, Reader, TitleError, Version, WriteError,
+};
 use proptest::prelude::*;
 use tempfile::TempDir;
 
@@ -15,7 +17,9 @@ impl Folder {
     fn new(files: &[(&str, &str)]) -> Self {
         let folder = tempfile::tempdir().unwrap();
         for (name, content) in files {
-            fs::write(folder.path().join(name), content).unwrap();
+            let path = folder.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
         }
         let library = Library::open(folder.path()).unwrap();
         Self { folder, library }
@@ -37,8 +41,21 @@ impl Folder {
         self.library.note(Reader::Owner, id).unwrap().version
     }
 
+    /// Changes the text and tags, but not the title.
     fn edit(&mut self, id: &str, text: &str, tags: &[&str]) -> Result<(), WriteError> {
-        self.library.edit(id, self.version(id), &draft(text, tags))
+        let title = self.library.draft(Reader::Owner, id).unwrap().title;
+        let draft = draft(&title, text, tags);
+        let new = self.library.edit(id, self.version(id), &draft)?;
+        assert_eq!(new.as_str(), id);
+        Ok(())
+    }
+
+    fn rename(&mut self, id: &str, title: &str) -> Result<NoteId, WriteError> {
+        let draft = Draft {
+            title: title.to_owned(),
+            ..self.library.draft(Reader::Owner, id).unwrap()
+        };
+        self.library.edit(id, self.version(id), &draft)
     }
 
     fn set_public(&mut self, id: &str, public: bool) -> Result<(), WriteError> {
@@ -58,8 +75,9 @@ impl Folder {
     }
 }
 
-fn draft(text: &str, tags: &[&str]) -> Draft {
+fn draft(title: &str, text: &str, tags: &[&str]) -> Draft {
     Draft {
+        title: title.to_owned(),
         text: text.to_owned(),
         tags: tags.iter().map(|tag| tag.to_string()).collect(),
     }
@@ -101,18 +119,24 @@ const THREAD: [(&str, &str); 5] = [
 #[test]
 fn a_new_note_is_private_unless_asked() {
     let mut folder = Folder::new(&[]);
-    let private = folder.library.create(&draft("a", &[]), false).unwrap();
-    let public = folder.library.create(&draft("b", &[]), true).unwrap();
+    let private = folder
+        .library
+        .create(&draft("a", "text", &[]), false)
+        .unwrap();
+    let public = folder
+        .library
+        .create(&draft("b", "text", &[]), true)
+        .unwrap();
     assert!(!folder.sees(Reader::Visitor, private.as_str()));
     assert!(folder.sees(Reader::Visitor, public.as_str()));
     let below = folder
         .library
-        .follow_up(public.as_str(), &draft("c", &[]))
+        .follow_up(public.as_str(), &draft("c", "text", &[]))
         .unwrap();
     assert!(folder.sees(Reader::Visitor, below.as_str()));
     let below = folder
         .library
-        .follow_up(private.as_str(), &draft("d", &[]))
+        .follow_up(private.as_str(), &draft("d", "text", &[]))
         .unwrap();
     assert!(!folder.sees(Reader::Visitor, below.as_str()));
 }
@@ -120,34 +144,228 @@ fn a_new_note_is_private_unless_asked() {
 #[test]
 fn a_followup_needs_a_parent() {
     let mut folder = Folder::new(&[("top.md", "text")]);
-    let result = folder.library.follow_up("other", &draft("a", &[]));
+    let result = folder.library.follow_up("other", &draft("a", "text", &[]));
     assert!(matches!(result, Err(WriteError::NotFound)));
 
     fs::remove_file(folder.folder.path().join("top.md")).unwrap();
-    let result = folder.library.follow_up("top", &draft("a", &[]));
+    let result = folder.library.follow_up("top", &draft("a", "text", &[]));
     assert!(matches!(result, Err(WriteError::Changed)));
     assert!(!folder.sees(Reader::Owner, "top"));
+}
+
+#[test]
+fn titles_name_files_and_folders() {
+    let mut folder = Folder::new(&[]);
+    let title = "Thoughts/Titles in Notes";
+    let id = folder.library.create(&draft(title, "text", &[]), false);
+    assert_eq!(id.unwrap().as_str(), title);
+    assert!(folder.exists("Thoughts/Titles in Notes.md"));
+
+    // A followup goes next to it, and so do its own.
+    let id = folder.library.follow_up(title, &draft("More", "text", &[]));
+    assert_eq!(id.unwrap().as_str(), "Thoughts/More");
+    let more = draft("Even more", "text", &[]);
+    folder.library.follow_up("Thoughts/More", &more).unwrap();
+    let expected = "parent: \"[[Thoughts/More]]\"\n";
+    assert!(folder.read("Thoughts/Even more.md").contains(expected));
+    let result = folder
+        .library
+        .follow_up(title, &draft("Other/a", "text", &[]));
+    let error = WriteError::InvalidTitle(TitleError::FollowupFolder);
+    assert_eq!(result.unwrap_err().to_string(), error.to_string());
+
+    // The folder is there already.
+    let other = draft("Thoughts/Other", "text", &[]);
+    folder.library.create(&other, false).unwrap();
+    for title in ["", "../a", "Thoughts/", "a?"] {
+        let result = folder.library.create(&draft(title, "text", &[]), false);
+        assert!(matches!(result, Err(WriteError::InvalidTitle(_))));
+    }
+    assert_eq!(folder.library.timeline(Reader::Owner).len(), 2);
+}
+
+#[test]
+fn a_new_note_never_replaces_a_file() {
+    let mut folder = Folder::new(&[("a.md", "mine"), ("file", "")]);
+    fs::create_dir(folder.folder.path().join("b.md")).unwrap();
+    folder.write("new.md", "new here");
+    for title in ["a", "b", "new"] {
+        let result = folder.library.create(&draft(title, "text", &[]), false);
+        assert!(matches!(result, Err(WriteError::TitleTaken(id)) if id.as_str() == title));
+    }
+    assert_eq!(folder.read("a.md"), "mine");
+    assert!(folder.sees(Reader::Owner, "new"));
+    let result = folder.library.create(&draft("file/a", "text", &[]), false);
+    assert!(matches!(result, Err(WriteError::Io(_))));
+}
+
+const BIKES: [(&str, &str); 5] = [
+    (
+        "Bikes/top.md",
+        "---\ndate: 2026-01-01\npublic: true\n---\ntop\n",
+    ),
+    (
+        "Bikes/one.md",
+        "---\ndate: 2026-01-02\nparent: \"[[Bikes/top]]\"\n---\none\n",
+    ),
+    (
+        "Bikes/below.md",
+        "---\ndate: 2026-01-03\nparent: \"[[Bikes/one]]\"\n---\nbelow\n",
+    ),
+    // Put there by hand.
+    (
+        "Other/two.md",
+        "---\ndate: 2026-01-04\nparent: \"[[Bikes/top]]\"\n---\ntwo\n",
+    ),
+    ("Bikes/unrelated.md", "---\ndate: 2026-01-05\n---\ntext\n"),
+];
+
+#[test]
+fn another_title_renames_the_file() {
+    let mut folder = Folder::new(&BIKES);
+    let new = folder.rename("Bikes/one", " first ").unwrap();
+    assert_eq!(new.as_str(), "Bikes/first");
+    assert!(!folder.exists("Bikes/one.md"));
+    let expected = BIKES[1].1;
+    assert_eq!(folder.read("Bikes/first.md"), expected);
+    let expected = "---\ndate: 2026-01-03\nparent: \"[[Bikes/first]]\"\n---\nbelow\n";
+    assert_eq!(folder.read("Bikes/below.md"), expected);
+
+    // Together with everything else.
+    let version = folder.version("Bikes/first");
+    let draft = draft("second", "new text", &["tag"]);
+    folder.library.edit("Bikes/first", version, &draft).unwrap();
+    let note = folder.library.note(Reader::Visitor, "Bikes/second");
+    assert_eq!(note.unwrap().text, "new text");
+    assert_eq!(note.unwrap().tags, ["tag"]);
+    assert!(folder.library.problems(Reader::Owner).is_empty());
+    assert!(matches!(
+        folder.rename("Bikes/second", "Other/second"),
+        Err(WriteError::InvalidTitle(TitleError::FollowupFolder))
+    ));
+}
+
+#[test]
+fn followups_go_to_another_folder_with_their_parent() {
+    let mut folder = Folder::new(&BIKES);
+    let new = folder.rename("Bikes/top", "Motor/Bikes/first").unwrap();
+    assert_eq!(new.as_str(), "Motor/Bikes/first");
+    let thread = folder.library.thread(Reader::Visitor, new.as_str());
+    let entries = thread.unwrap().entries.into_iter();
+    let ids: Vec<_> = entries.map(|entry| entry.note.id.to_string()).collect();
+    let expected = [
+        "Motor/Bikes/first",
+        "Motor/Bikes/one",
+        "Motor/Bikes/below",
+        "Other/two",
+    ];
+    assert_eq!(ids, expected);
+    for id in expected {
+        assert!(folder.exists(&format!("{id}.md")), "{id}");
+    }
+    assert!(folder.exists("Bikes/unrelated.md"));
+    assert!(!folder.exists("Bikes/one.md"));
+    assert!(folder.library.problems(Reader::Owner).is_empty());
+
+    // Back to the notes folder itself.
+    folder.rename("Motor/Bikes/first", "top").unwrap();
+    assert!(folder.exists("top.md") && folder.exists("below.md"));
+}
+
+#[test]
+fn a_rename_that_is_refused_changes_nothing() {
+    let mut folder = Folder::new(&BIKES);
+    folder.write("below.md", "in the way of a followup");
+    folder.write("file", "");
+    for title in [
+        "Bikes/unrelated",
+        "Bikes/one",
+        "moved",
+        // It would be in the way of its own followup.
+        "New/one",
+        "",
+        "a?",
+        "file/a",
+    ] {
+        let version = folder.version("Bikes/top");
+        let draft = draft(title, "new text", &[]);
+        let result = folder.library.edit("Bikes/top", version, &draft);
+        let expected = match title {
+            "" | "a?" => matches!(result, Err(WriteError::InvalidTitle(_))),
+            "file/a" => matches!(result, Err(WriteError::Io(_))),
+            _ => matches!(result, Err(WriteError::TitleTaken(_))),
+        };
+        assert!(expected, "{title}: {result:?}");
+        for (name, content) in BIKES {
+            assert_eq!(folder.read(name), content, "{title}");
+        }
+    }
+
+    // Nor if a followup, which would be written again, isn't the one shown.
+    let theirs = BIKES[1].1.replace("one", "theirs");
+    folder.write("Bikes/one.md", &theirs);
+    let result = folder.rename("Bikes/top", "Bikes/new");
+    assert!(matches!(result, Err(WriteError::Changed)));
+    assert!(folder.exists("Bikes/top.md"));
+    folder.rename("Bikes/top", "Bikes/new").unwrap();
+    assert!(folder.read("Bikes/one.md").contains("theirs"));
+}
+
+#[test]
+fn notes_without_a_title_can_get_one() {
+    let untitled = "2026-01-01T10-20-30-000000";
+    let mut folder = Folder::new(&[
+        (
+            "2026-01-01T10-20-30-000000.md",
+            "---\ndate: 2026-01-01T10:20:30\n---\ntext\n",
+        ),
+        (
+            "2026-01-02T10-20-30-000000.md",
+            "---\ndate: 2026-01-02T10:20:30\nparent: \"[[2026-01-01T10-20-30-000000]]\"\n---\nbelow\n",
+        ),
+    ]);
+    // Or stay as they are.
+    folder.edit(untitled, "new text", &[]).unwrap();
+    folder.rename(untitled, "Bikes/top").unwrap();
+    assert!(folder.exists("Bikes/2026-01-02T10-20-30-000000.md"));
+    let thread = folder.library.thread(Reader::Owner, "Bikes/top").unwrap();
+    assert_eq!(thread.entries.len(), 2);
+    let result = folder.rename("Bikes/top", "");
+    assert!(matches!(
+        result,
+        Err(WriteError::InvalidTitle(TitleError::Missing))
+    ));
+}
+
+#[test]
+fn a_title_written_by_hand_can_stay() {
+    let mut folder = Folder::new(&[("What? .md", "---\ndate: 2026-01-01\n---\ntext")]);
+    folder.edit("What? ", "new text", &[]).unwrap();
+    assert!(folder.read("What? .md").ends_with("new text\n"));
 }
 
 #[test]
 fn text_and_tags_are_checked() {
     let mut folder = Folder::new(&[]);
     for text in ["", " \n\t\r\n "] {
-        let result = folder.library.create(&draft(text, &[]), false);
+        let result = folder.library.create(&draft("a", text, &[]), false);
         assert!(matches!(result, Err(WriteError::Empty)));
     }
     let url = format!("https://example.com/{}", "long/".repeat(200));
     let limit = "é".repeat(MAX_LENGTH - 1) + " ";
-    for text in [url.clone(), limit.clone() + &url] {
-        folder.library.create(&draft(&text, &[]), false).unwrap();
+    for (title, text) in [("a", url.clone()), ("b", limit.clone() + &url)] {
+        let draft = draft(title, &text, &[]);
+        folder.library.create(&draft, false).unwrap();
     }
-    let result = folder.library.create(&draft(&(limit + "éé"), &[]), false);
+    let too_long = draft("c", &(limit + "éé"), &[]);
+    let result = folder.library.create(&too_long, false);
     assert!(
         matches!(result, Err(WriteError::TooLong(502))),
         "{result:?}"
     );
     for tag in ["2026", "two words", "", "a,b"] {
-        let result = folder.library.create(&draft("text", &["ok", tag]), false);
+        let draft = draft("c", "text", &["ok", tag]);
+        let result = folder.library.create(&draft, false);
         assert!(matches!(result, Err(WriteError::InvalidTag(t)) if t == tag));
     }
     assert_eq!(folder.library.timeline(Reader::Owner).len(), 2);
@@ -204,8 +422,17 @@ fn tags_that_are_not_valid_are_not_lost() {
 #[test]
 fn a_note_changed_elsewhere_is_not_overwritten() {
     type Change = fn(&mut Library, &str, Version) -> Result<(), WriteError>;
-    let changes: [Change; 4] = [
-        |library, id, version| library.edit(id, version, &draft("mine", &[])),
+    let changes: [Change; 5] = [
+        |library, id, version| {
+            let draft = draft("top", "mine", &[]);
+            library.edit(id, version, &draft).map(drop)
+        },
+        |library, id, version| {
+            let draft = draft("other", "mine", &[]);
+            let new = library.edit(id, version, &draft)?;
+            assert_eq!(new.as_str(), "other");
+            Ok(())
+        },
         |library, id, version| library.set_public(id, version, false),
         |library, id, version| library.delete_branch(id, version),
         |library, id, version| library.delete_and_reattach(id, version),
@@ -275,7 +502,7 @@ fn a_note_with_broken_properties_can_only_be_deleted_or_followed_up() {
     ));
     folder
         .library
-        .follow_up("bad", &draft("below", &[]))
+        .follow_up("bad", &draft("below", "text", &[]))
         .unwrap();
     assert_eq!(folder.read("bad.md"), "---\n[\n---\ntext");
     folder.delete_and_reattach("bad").unwrap();
@@ -347,6 +574,17 @@ fn the_trash_keeps_notes_with_the_same_name() {
     assert_eq!(folder.read(".trash/a.md"), "first");
     assert_eq!(folder.read(".trash/a 2.md"), "second");
     assert_eq!(folder.read(".trash/a 2 2.md"), "other");
+}
+
+#[test]
+fn the_trash_has_no_folders() {
+    let mut folder = Folder::new(&[("a.md", "first"), ("b/a.md", "second"), ("c/a.md", "third")]);
+    for id in ["a", "b/a", "c/a"] {
+        folder.delete_branch(id).unwrap();
+    }
+    assert_eq!(folder.read(".trash/a.md"), "first");
+    assert_eq!(folder.read(".trash/a 2.md"), "second");
+    assert_eq!(folder.read(".trash/a 3.md"), "third");
 }
 
 #[test]
@@ -490,7 +728,10 @@ fn links_and_permissions_are_kept() {
     assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 1);
 
     // Like any other new file, whatever the system's default is.
-    let id = folder.library.create(&draft("text", &[]), false).unwrap();
+    let id = folder
+        .library
+        .create(&draft("new", "text", &[]), false)
+        .unwrap();
     folder.write("ordinary", "");
     let path = folder.folder.path();
     assert_eq!(
@@ -526,6 +767,25 @@ fn searches_text_with_the_newest_first() {
         .collect();
     assert_eq!(matches, ["Endereço", "novo"]);
     assert!(folder.library.search(Reader::Owner, " ").is_empty());
+}
+
+#[test]
+fn searches_titles_with_their_folders() {
+    let folder = Folder::new(&[
+        ("Viagens/São Paulo.md", "---\ndate: 2026-01-01\n---\nhotel"),
+        ("other.md", "---\ndate: 2026-01-02\n---\nhotel em Paris"),
+        // It has no title, only a date.
+        ("2026-01-03T10-20-30-000000.md", "text"),
+    ]);
+    let results = folder.library.search(Reader::Owner, "viagens hotel sao");
+    assert_eq!(results.len(), 1);
+    let title = results[0].note.id.as_str();
+    let matches = results[0].title_matches.iter().map(|m| &title[m.clone()]);
+    assert_eq!(matches.collect::<Vec<_>>(), ["Viagens", "São"]);
+    let text = &results[0].note.text;
+    let matches = results[0].matches.iter().map(|m| &text[m.clone()]);
+    assert_eq!(matches.collect::<Vec<_>>(), ["hotel"]);
+    assert!(folder.library.search(Reader::Owner, "2026").is_empty());
 }
 
 #[test]
@@ -591,18 +851,24 @@ fn search_and_tags_show_visitors_nothing_private() {
 #[derive(Debug, Clone)]
 enum Operation {
     Create {
+        title: String,
         text: String,
         tags: Vec<String>,
         public: bool,
     },
     FollowUp {
         note: usize,
+        title: String,
         text: String,
     },
     Edit {
         note: usize,
         text: String,
         tags: Vec<String>,
+    },
+    Rename {
+        note: usize,
+        title: String,
     },
     SetPublic {
         note: usize,
@@ -619,11 +885,18 @@ enum Operation {
 fn any_operation() -> impl Strategy<Value = Operation> {
     let text = "[a-cé#\\-:\\[\\] \\n]{0,8}[a-c]";
     let tags = proptest::collection::vec("[a-c]{1,2}", 0..3);
+    // Few enough to be the same often.
+    let title = "([ab]/){0,2}[a-cé#]{1,2}";
+    let name = "[a-cé#]{1,2}";
     let note = 0usize..100;
     prop_oneof![
-        2 => (text, tags.clone(), any::<bool>())
-            .prop_map(|(text, tags, public)| Operation::Create { text, tags, public }),
-        6 => (note.clone(), text).prop_map(|(note, text)| Operation::FollowUp { note, text }),
+        2 => (title, text, tags.clone(), any::<bool>()).prop_map(
+            |(title, text, tags, public)| Operation::Create { title, text, tags, public }
+        ),
+        6 => (note.clone(), name, text)
+            .prop_map(|(note, title, text)| Operation::FollowUp { note, title, text }),
+        3 => (note.clone(), prop_oneof![title, name])
+            .prop_map(|(note, title)| Operation::Rename { note, title }),
         2 => (note.clone(), text, tags)
             .prop_map(|(note, text, tags)| Operation::Edit { note, text, tags }),
         1 => (note.clone(), any::<bool>())
@@ -647,16 +920,40 @@ fn run(library: &mut Library, operation: Operation) -> Result<(), WriteError> {
             .collect();
         (!notes.is_empty()).then(|| notes[note % notes.len()].clone())
     };
-    match operation {
-        Operation::Create { text, tags, public } => {
-            library.create(&Draft { text, tags }, public).map(drop)
+    // Titles that can't be used are refused, which is fine.
+    let titled = |result: Result<NoteId, WriteError>| match result {
+        Err(WriteError::TitleTaken(_) | WriteError::InvalidTitle(TitleError::FollowupFolder)) => {
+            Ok(())
         }
-        Operation::FollowUp { note, text } => match pick(library, note) {
-            Some((id, _)) => library.follow_up(id.as_str(), &draft(&text, &[])).map(drop),
+        result => result.map(drop),
+    };
+    match operation {
+        Operation::Create {
+            title,
+            text,
+            tags,
+            public,
+        } => titled(library.create(&Draft { title, text, tags }, public)),
+        Operation::FollowUp { note, title, text } => match pick(library, note) {
+            Some((id, _)) => titled(library.follow_up(id.as_str(), &draft(&title, &text, &[]))),
             None => Ok(()),
         },
         Operation::Edit { note, text, tags } => match pick(library, note) {
-            Some((id, version)) => library.edit(id.as_str(), version, &Draft { text, tags }),
+            Some((id, version)) => {
+                let title = library.draft(Reader::Owner, id.as_str()).unwrap().title;
+                let draft = Draft { title, text, tags };
+                library.edit(id.as_str(), version, &draft).map(drop)
+            }
+            None => Ok(()),
+        },
+        Operation::Rename { note, title } => match pick(library, note) {
+            Some((id, version)) => {
+                let draft = Draft {
+                    title,
+                    ..library.draft(Reader::Owner, id.as_str()).unwrap()
+                };
+                titled(library.edit(id.as_str(), version, &draft))
+            }
             None => Ok(()),
         },
         Operation::SetPublic { note, public } => match pick(library, note) {
@@ -694,6 +991,8 @@ proptest! {
                 ("z.md", "---\ndate: 2026-01-04\nparent: y\npublic: true\n---\nz"),
                 ("C# [1].md", "no properties"),
                 ("undated.md", "---\nparent: C# [1].md\n---\nundated"),
+                ("a/x.md", "---\ndate: 2026-01-05\nparent: y\n---\nin a folder"),
+                ("a/y.md", "---\ndate: 2026-01-06\nparent: a/x\n---\nin a folder"),
             ]
         } else {
             &[]
@@ -708,6 +1007,12 @@ proptest! {
             prop_assert_eq!(before, everything(&library), "{:?}", operation);
             if !messy {
                 prop_assert!(library.problems(Reader::Owner).is_empty());
+                for summary in library.timeline(Reader::Owner) {
+                    let thread = library.thread(Reader::Owner, summary.note.id.as_str()).unwrap();
+                    for entry in &thread.entries {
+                        prop_assert_eq!(entry.note.id.folder(), summary.note.id.folder());
+                    }
+                }
             }
         }
     }

@@ -170,7 +170,10 @@ class Novelo:
         shutil.rmtree(self.notes)
 
     def file_with(self, text):
-        return next(p for p in self.notes.glob("*.md") if text in p.read_text())
+        return next(p for p in self.files() if text in p.read_text())
+
+    def files(self):
+        return [p for p in self.notes.rglob("*.md") if ".trash" not in p.parts]
 
 
 def test(browser, novelo, screenshot):
@@ -195,19 +198,39 @@ def test(browser, novelo, screenshot):
     b.run("""const text = document.querySelector("textarea"); text.value = "";
         text.dispatchEvent(new Event("input", {bubbles: true}))""")
 
-    # New notes.
+    # New notes. Enter goes from the title to the text, and doesn't save.
+    enter = "\ue007"
+    b.type(".new-note [name=title]", "First" + enter)
+    assert b.run("return document.activeElement.name") == "text"
     b.type(".new-note textarea", "Another note")
+    assert novelo.files() == []
     b.click(".new-note button", "Add")
     b.expect(".card .text", ["Another note"])
+    b.expect(".card .title", ["First"])
+    assert [p.name for p in novelo.files()] == ["First.md"]
+    b.type(".new-note [name=title]", "Bikes/Looking for one")
     b.type(".new-note textarea", "Looking for a **motorbike** for long trips\nhttps://example.com/a")
     b.type(".new-note [name=tags]", "motorbike, trips")
     b.click(".new-note button", "Add")
     b.expect(".card strong", ["motorbike"])
     b.expect(".card .tag", ["#motorbike", "#trips"])
+    b.expect(".card .title", ["Bikes/Looking for one", "First"])
+    assert (novelo.notes / "Bikes/Looking for one.md").exists()
     assert b.run("return document.querySelector('.new-note textarea').value") == ""
+    assert b.run("return document.querySelector('.new-note [name=title]').value") == ""
+
+    # A title that is taken can be changed without writing the rest again.
+    b.type(".new-note [name=title]", "First")
+    b.type(".new-note textarea", "Added by keyboard")
+    b.click(".new-note button", "Add")
+    b.expect(".new-note .error", ["There is already a note called `First`."])
+    assert b.run("return document.activeElement.name") == "title"
+    b.run("document.querySelectorAll('.new-note :is(textarea, [name=title])')"
+          ".forEach((field) => field.value = '')")
 
     # Ctrl+Enter also adds a note, but not one that is too long.
     ctrl_enter = "\ue009\ue007"
+    b.type(".new-note [name=title]", "Keyboard")
     b.run("""const text = document.querySelector("textarea"); text.value = "x".repeat(501);
         text.dispatchEvent(new Event("input", {bubbles: true}))""")
     b.type(".new-note textarea", ctrl_enter)
@@ -216,7 +239,7 @@ def test(browser, novelo, screenshot):
         text.dispatchEvent(new Event("input", {bubbles: true}))""")
     b.type(".new-note textarea", "Added by keyboard" + ctrl_enter)
     b.expect(".card:first-of-type .text", ["Added by keyboard"])
-    assert len(list(novelo.notes.glob("*.md"))) == 3
+    assert len(novelo.files()) == 3
     b.click(".card:first-of-type .action", "Delete")
     b.click(".panel button", "Delete")
     b.expect(".card strong", ["motorbike"])
@@ -225,22 +248,41 @@ def test(browser, novelo, screenshot):
     # Followups, from the card and then inside the thread.
     b.click(".card:first-of-type .action", "+ Followup")
     b.find(".panel textarea")
-    assert b.run("return document.activeElement.closest('.panel') !== null")
+    assert b.run("return document.activeElement.matches('.panel [name=title]')")
+    b.type(".panel [name=title]", "Test ride")
     b.type(".panel textarea", "Test ride done")
     b.click(".panel button", "Add followup")
     b.expect(".highlight .text", ["Test ride done"])
     b.click(".highlight .action", "+ Followup")
+    b.type(".panel [name=title]", "Smaller model")
     b.type(".panel textarea", "Ask about the smaller model")
     b.click(".panel button", "Add followup")
     b.expect(".indent-2 .text", ["Ask about the smaller model"])
     b.click(".thread .indent-0 .action", "+ Followup")
+    b.type(".panel [name=title]", "Quotes")
     b.type(".panel textarea", "Asked for three quotes")
     b.click(".panel button", "Add followup")
     b.expect(".indent-1 .text", ["Test ride done", "Asked for three quotes"])
+    titles = ["Bikes/Looking for one", "Test ride", "Smaller model", "Quotes"]
+    b.expect(".thread:not(.card) .title", titles)
+    assert len(list((novelo.notes / "Bikes").glob("*.md"))) == 4
     screenshot("thread")
+
+    # Another title is another file, and another folder is for the whole thread.
+    b.click(".indent-0 .action", "Edit")
+    b.find(".panel")
+    b.run("document.querySelector('.panel [name=title]').value = ''")
+    b.type(".panel [name=title]", "Motor/Bikes/Looking" + ctrl_enter)
+    titles = ["Motor/Bikes/Looking", "Test ride", "Smaller model", "Quotes"]
+    b.expect(".thread:not(.card) .title", titles)
+    b.expect(".panel", [])
+    assert len(list((novelo.notes / "Motor/Bikes").glob("*.md"))) == 4
 
     # What isn't saved is only discarded if the user says so.
     b.click(".indent-2 .action", "+ Followup")
+    b.type(".panel [name=title]", "only a title")
+    b.click(".indent-0 .action", "Edit")
+    b.send("WebDriver:DismissAlert")
     b.type(".panel textarea", "unsaved")
     b.click(".indent-0 .action", "Edit")
     b.send("WebDriver:DismissAlert")
@@ -266,6 +308,7 @@ def test(browser, novelo, screenshot):
 
     # Ctrl+Enter saves, from the text or the tags, when following up and editing.
     b.click(".indent-2 .action", "+ Followup")
+    b.type(".panel [name=title]", "Keyboard")
     b.type(".panel textarea", "By keyboard" + ctrl_enter)
     b.expect(".indent-3.highlight .text", ["By keyboard"])
     b.click(".indent-3 .action", "Edit")
@@ -286,16 +329,16 @@ def test(browser, novelo, screenshot):
 
     # The map, where everything stays in the map.
     b.click(".views a", "Map")
-    boxes = ["Looking for a **motorbike** for long trips…",
-             "Test ride done", value, "Asked for three quotes"]
+    boxes = ["Looking", "Test ride", "Smaller model", "Quotes"]
     b.expect(".box", boxes)
     b.expect(".selected strong", ["motorbike"])
-    b.click(".box", "Test ride done")
-    b.expect(".box[aria-current]", ["Test ride done"])
+    b.click(".box", "Test ride")
+    b.expect(".box[aria-current]", ["Test ride"])
     b.expect(".selected .text", ["Test ride done"])
-    assert b.run("return document.activeElement.textContent.trim()") == "Test ride done"
+    assert b.run("return document.activeElement.textContent.trim()") == "Test ride"
     screenshot("map")
     b.click(".selected .action", "+ Followup")
+    b.type(".panel [name=title]", "It's 'quoted'")
     b.type(".panel textarea", "From the map")
     b.click(".panel button", "Add followup")
     b.expect(".selected .text", ["From the map"])
@@ -306,7 +349,7 @@ def test(browser, novelo, screenshot):
 
     # A map that doesn't fit stays where it was.
     b.send("WebDriver:SetWindowRect", {"width": 420, "height": 900})
-    b.click(".box", "Asked for three quotes")
+    b.click(".box", "Quotes")
     b.expect(".selected .text", ["Asked for three quotes"])
     assert b.run("""const map = document.querySelector(".map").getBoundingClientRect();
         const box = document.querySelector(".box[aria-current]").getBoundingClientRect();
@@ -318,7 +361,7 @@ def test(browser, novelo, screenshot):
     assert b.run("return document.querySelector('.map').scrollLeft") == left
     b.click(".panel .action", "Cancel")
     b.send("WebDriver:SetWindowRect", {"width": 1000, "height": 900})
-    b.click(".box", "From the map!")
+    b.click(".box", "It's 'quoted'")
     b.expect(".selected .text", ["From the map!"])
     b.click(".selected .action", "Delete")
     b.click(".panel button", "Delete")
@@ -388,6 +431,7 @@ def test(browser, novelo, screenshot):
 
     # Without an answer, the text stays.
     b.click(".card .action", "+ Followup")
+    b.type(".panel [name=title]", "Still")
     b.type(".panel textarea", "still here")
     novelo.stop()
     b.click(".panel button", "Add followup")

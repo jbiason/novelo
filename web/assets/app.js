@@ -42,7 +42,9 @@ function prepare(element) {
 
 function isUnsaved(form) {
   const text = form.querySelector("textarea");
-  return text && ("unsaved" in text.dataset || text.value !== text.defaultValue);
+  if (!text) return false;
+  const fields = [text, form.querySelector("[name=title]")];
+  return "unsaved" in text.dataset || fields.some((field) => field.value !== field.defaultValue);
 }
 
 function unsavedForms(element) {
@@ -52,6 +54,14 @@ function unsavedForms(element) {
 document.addEventListener("input", ({ target }) => {
   const form = target.closest("form[data-limit]");
   if (form) count(form);
+});
+
+// Enter goes from the title to the text, instead of saving the note.
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.ctrlKey || event.isComposing) return;
+  if (!event.target.matches("form[data-limit] [name=title]")) return;
+  event.preventDefault();
+  event.target.form.querySelector("textarea").focus();
 });
 
 // Ctrl+Enter saves the note, from any of its fields.

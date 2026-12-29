@@ -38,6 +38,7 @@ input[type="text"], input[type="search"], textarea, select {
 }
 
 textarea { display: block; width: 100%; resize: vertical; }
+[name="title"] { display: block; width: 100%; margin-bottom: 0.5rem; font-weight: 600; }
 
 button {
   background: var(--accent);
@@ -153,6 +154,8 @@ header select { max-width: 12rem; }
 .indent-8 { margin-left: 10rem; }
 [class*="indent-"]:not(.indent-0) { border-left: 2px solid var(--line); }
 
+.title { margin: 0 0 0.3rem; font-size: 1.1rem; line-height: 1.35; overflow-wrap: anywhere; }
+.folder { color: var(--quiet); font-weight: 400; }
 .text, .typed { overflow-wrap: anywhere; }
 .text > :first-child { margin-top: 0; }
 .text > :last-child { margin-bottom: 0; }

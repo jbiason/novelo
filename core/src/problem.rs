@@ -4,7 +4,7 @@ use crate::NoteId;
 /// automatically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
-    /// The name of the file, including `.md`.
+    /// The path of the file inside the notes folder, including `.md`.
     pub file: String,
     pub kind: ProblemKind,
 }
