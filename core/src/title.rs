@@ -14,6 +14,10 @@ pub enum TitleError {
     /// Not every system allows it in filenames.
     #[error("the title can't have `{0}`, because it names the file")]
     Character(char),
+    /// Obsidian takes what comes after it in a link for a heading, and there is no
+    /// way to escape it.
+    #[error("the title can't have `#`, because Obsidian couldn't link to the note")]
+    Unlinkable,
     #[error("the title can't have tabs or other control characters")]
     Control,
     /// The file or folder would be hidden.
@@ -72,6 +76,9 @@ fn check_part(part: &str, is_folder: bool) -> Result<(), TitleError> {
     if part.contains(char::is_control) {
         return Err(TitleError::Control);
     }
+    if part.contains('#') {
+        return Err(TitleError::Unlinkable);
+    }
     if let Some(character) = part.chars().find(|&c| r#"\:*?"<>|"#.contains(c)) {
         return Err(TitleError::Character(character));
     }
@@ -95,7 +102,7 @@ mod tests {
                 "Titles in Notes",
             ),
             (" a / b/c. ", Some("a/b"), "c."),
-            ("C# & [São] 100%", None, "C# & [São] 100%"),
+            ("C^ & [São] 100%", None, "C^ & [São] 100%"),
         ] {
             let id = top_level_id(title).unwrap();
             assert_eq!((id.folder(), id.name()), (folder, name), "{title}");
@@ -118,6 +125,8 @@ mod tests {
             ("a./b", TitleError::FolderDot),
             ("a\tb", TitleError::Control),
             ("what?", TitleError::Character('?')),
+            ("C# notes", TitleError::Unlinkable),
+            ("C#/notes", TitleError::Unlinkable),
             ("a\\b", TitleError::Character('\\')),
         ] {
             assert_eq!(top_level_id(title), Err(error), "{title:?}");

@@ -325,15 +325,16 @@ fn parent(value: &Value) -> Option<NoteId> {
     Some(NoteId::new(id.strip_suffix(".md").unwrap_or(id)))
 }
 
-/// How to write a parent so that [`parent`] finds it again.
+/// How to write a parent so that [`parent`] finds it again. It is a link if
+/// possible, as Obsidian only connects the notes then.
 fn parent_value(id: &NoteId) -> Value {
-    let link = Value::from(format!("[[{id}]]"));
-    // Some names can't be in a link, such as those with `#`.
-    if parent(&link).as_ref() == Some(id) {
-        link
-    } else {
-        Value::from(id.file_name())
-    }
+    // The second one is for names that already end in `.md`.
+    let links = [format!("[[{id}]]"), format!("[[{}]]", id.file_name())];
+    let mut links = links.into_iter().map(Value::from);
+    let link = links.find(|link| parent(link).as_ref() == Some(id));
+    // Files added by hand can have names that can't be in a link, such as those
+    // with `#`.
+    link.unwrap_or_else(|| Value::from(id.file_name()))
 }
 
 fn tags(value: Option<&Value>) -> (Vec<String>, Vec<ProblemKind>) {
@@ -511,6 +512,28 @@ mod tests {
             prop_assert_eq!(new.note.date, old.note.date);
             prop_assert!(!new.note.read_only);
         }
+    }
+
+    #[test]
+    fn the_parent_is_a_link_for_any_title() {
+        for title in [
+            "a",
+            "a/b c",
+            "v1.2",
+            "a^b",
+            "a [b]",
+            "[a] b",
+            "notes.md",
+            "a's & b, 100%",
+        ] {
+            let id = crate::title::top_level_id(title).unwrap();
+            let link = parent_value(&id);
+            let text = link.as_str().unwrap();
+            assert!(text.starts_with("[[") && text.ends_with("]]"), "{text}");
+            assert_eq!(parent(&link), Some(id));
+        }
+        // Only possible by hand.
+        assert_eq!(parent_value(&NoteId::new("C#")), Value::from("C#.md"));
     }
 
     #[test]

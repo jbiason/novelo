@@ -177,7 +177,7 @@ fn titles_name_files_and_folders() {
     // The folder is there already.
     let other = draft("Thoughts/Other", "text", &[]);
     folder.library.create(&other, false).unwrap();
-    for title in ["", "../a", "Thoughts/", "a?"] {
+    for title in ["", "../a", "Thoughts/", "a?", "C#"] {
         let result = folder.library.create(&draft(title, "text", &[]), false);
         assert!(matches!(result, Err(WriteError::InvalidTitle(_))));
     }
@@ -886,8 +886,8 @@ fn any_operation() -> impl Strategy<Value = Operation> {
     let text = "[a-cé#\\-:\\[\\] \\n]{0,8}[a-c]";
     let tags = proptest::collection::vec("[a-c]{1,2}", 0..3);
     // Few enough to be the same often.
-    let title = "([ab]/){0,2}[a-cé#]{1,2}";
-    let name = "[a-cé#]{1,2}";
+    let title = "([ab]/){0,2}[a-cé^\\[\\]]{1,2}";
+    let name = "[a-cé^\\[\\]]{1,2}";
     let note = 0usize..100;
     prop_oneof![
         2 => (title, text, tags.clone(), any::<bool>()).prop_map(

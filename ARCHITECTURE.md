@@ -57,7 +57,8 @@ Test ride done. Too heavy in the city, great on the road.
 - **The path is the title and the ID.** `Thoughts/Titles in Notes` is the file
   `Titles in Notes.md` in the folder `Thoughts`, which is created if it doesn't
   exist. So there can't be two notes with the same title in a folder, and a title
-  can't have what some system doesn't allow in filenames, such as `?` or `:`.
+  can't have what some system doesn't allow in filenames, such as `?` or `:`, nor
+  `#`, which can't be in an Obsidian link.
   Files added by hand can have any name, and keep it until their title is changed.
 - **Followups are in the folder of their parent**, so their titles can't have `/`.
   Moving a note to another folder also moves the followups next to it, and theirs.
@@ -68,6 +69,8 @@ Test ride done. Too heavy in the city, great on the road.
   `2026-12-25T14-30-22-481093`. They are shown without a title until they get one.
 - **Dates have whole seconds**, as in Obsidian. A note made in the same second as
   another gets the next one, so that they stay in order.
+- **`parent` is an Obsidian link.** Obsidian also reads links in properties, so
+  its graph and backlinks connect the notes without a link in the text.
 - **Only `parent` is stored.** Followups are found from it, so the two sides of
   a link can't disagree. A link in the text never affects a thread.
 - **What Novelo doesn't know stays.** Other properties and their order are kept,
